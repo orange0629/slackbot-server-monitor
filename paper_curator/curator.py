@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,6 +16,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from config import (
     PAPER_CURATOR_CHANNEL,
     PAPER_CURATOR_MAX_MAIN_POST,
+    PAPER_CURATOR_CONTINUOUS_SOURCES,
+    PAPER_CURATOR_MAX_PER_VENUE_IN_MAIN,
+    PAPER_CURATOR_MAX_PRESTIGE_IN_MAIN,
+    PAPER_CURATOR_PRESTIGE_RESCUE_FLOOR,
+    PAPER_CURATOR_SURVEY_SCORE_CAP,
     PAPER_CURATOR_MAX_TAGS_PER_MEMBER,
     PAPER_CURATOR_QUIET_DAY_NOTE,
     PAPER_CURATOR_TOP_K_PER_MEMBER,
@@ -72,11 +78,16 @@ def run_curation(dry_run: bool = False, preview_dm: Optional[str] = None) -> boo
 
     raw = sources.fetch_all(since_iso=since_iso)
     fresh = [p for p in raw if p["id"] and p["id"] not in seen]
-    # Dedup within batch by id (different sources can carry the same paper).
+    # Dedup within batch by id (different sources can carry the same paper), then
+    # by normalized title: OSF exposes each revision under its own id (…_v1, …_v2)
+    # so an id-only dedup lets the same preprint eat two slots in the digest.
     by_id: Dict[str, Dict] = {}
     for p in fresh:
         by_id.setdefault(p["id"], p)
-    fresh = list(by_id.values())
+    by_title: Dict[str, Dict] = {}
+    for p in by_id.values():
+        by_title.setdefault(_title_key(p), p)
+    fresh = list(by_title.values())
     logger.info("paper_curator: %d fresh papers after dedup", len(fresh))
     pre_lang = len(fresh)
     fresh = _filter_english(fresh)
@@ -103,8 +114,8 @@ def run_curation(dry_run: bool = False, preview_dm: Optional[str] = None) -> boo
     # title-only relevance. Drop ones whose best match to any lab member is too
     # weak rather than pulling them through the LLM judge — this deliberately
     # overrides the prestige force-pass above for these sources.
+    paper_max_sim = sim.max(axis=1) if sim.size else None
     if PAPER_CURATOR_TITLE_SIM_FLOOR > 0 and sim.size:
-        paper_max_sim = sim.max(axis=1)
         kept, dropped = [], 0
         for i in candidate_idx:
             src = (fresh[i].get("source") or "").split(":", 1)[0].strip().lower()
@@ -126,6 +137,12 @@ def run_curation(dry_run: bool = False, preview_dm: Optional[str] = None) -> boo
     candidates = [fresh[i] for i in candidate_idx]
     if not candidates:
         return _maybe_quiet_post(dry_run, preview_dm)
+    # Carry the bi-encoder score through as a tiebreaker. The judge's scale is
+    # coarse (a small model buckets most keepers into one or two integers), so
+    # sorting on the judgment alone leaves large ties broken by list order.
+    if paper_max_sim is not None:
+        for i, p in zip(candidate_idx, candidates):
+            p["_sim"] = float(paper_max_sim[i])
 
     # The LLM judges only against taggable_members so it can't accidentally
     # tag the PI (or anyone else outside the tag pool).
@@ -136,7 +153,8 @@ def run_curation(dry_run: bool = False, preview_dm: Optional[str] = None) -> boo
     items: List[Dict[str, Any]] = []
     if llm_offline:
         # Fallback: no tags, top by sim but float prestige venues to the front.
-        ordered = sorted(candidates, key=lambda p: _prestige_boost(p),
+        ordered = sorted(candidates,
+                         key=lambda p: (_prestige_boost(p), p.get("_sim", 0.0)),
                          reverse=True)
         for p in ordered[:PAPER_CURATOR_MAX_MAIN_POST * 2]:
             items.append({"paper": p,
@@ -144,25 +162,13 @@ def run_curation(dry_run: bool = False, preview_dm: Optional[str] = None) -> boo
                                        "score": 5 + _prestige_boost(p),
                                        "tags": [], "one_line_why": ""}})
     else:
-        member_name_set = {m["name"] for m in taggable_members}
-        for p, j in zip(candidates, judgments):
-            if not j:
-                continue
-            # Bump prestige venues before the relevance gate so a borderline
-            # Science/Nature/PNAS paper can be rescued into being tagged.
-            _apply_prestige(p, j, PAPER_CURATOR_TAG_SCORE_THRESHOLD)
-            if not j.get("relevant"):
-                continue
-            j["tags"] = [t for t in j.get("tags", []) if t in member_name_set]
-            items.append({"paper": p, "judgment": j})
-        items.sort(key=lambda x: x["judgment"].get("score", 0), reverse=True)
+        items = rank_items(candidates, judgments, taggable_members)
 
     items = _apply_tag_cap(items, PAPER_CURATOR_MAX_TAGS_PER_MEMBER)
     if not items:
         return _maybe_quiet_post(dry_run, preview_dm)
 
-    main_items = items[:PAPER_CURATOR_MAX_MAIN_POST]
-    overflow_items = items[PAPER_CURATOR_MAX_MAIN_POST:]
+    main_items, overflow_items = _split_main(items)
     header_note = "(LLM offline — bi-encoder ranking only)" if llm_offline else None
 
     if dry_run and preview_dm is None:
@@ -235,6 +241,125 @@ def _looks_english_ascii(paper: Dict) -> bool:
     return ascii_letters / len(letters) >= 0.85
 
 
+def rank_items(candidates: List[Dict], judgments: List[Optional[Dict]],
+               taggable_members: List[Dict]) -> List[Dict]:
+    """Gate on the judge's verdict, then order the keepers.
+
+    Public because paper_curator.replay re-scores archived days through this
+    exact function — a replay that reimplemented the ranking would drift from
+    production and quietly stop measuring it.
+    """
+    member_name_set = {m["name"] for m in taggable_members}
+    items: List[Dict[str, Any]] = []
+    for p, j in zip(candidates, judgments):
+        if not j:
+            continue
+        # Cap literature reviews BEFORE the prestige boost, so a review in a
+        # prestige venue cannot be rescued back over its own cap.
+        _apply_survey_cap(p, j)
+        # Bump prestige venues before the relevance gate so a borderline
+        # Science/Nature/PNAS paper can be rescued into being tagged.
+        _apply_prestige(p, j, PAPER_CURATOR_TAG_SCORE_THRESHOLD)
+        if not j.get("relevant"):
+            continue
+        j["tags"] = [t for t in j.get("tags", []) if t in member_name_set]
+        items.append({"paper": p, "judgment": j})
+    # Rank on the judge's own verdict first. But its scale is coarse — a small
+    # model buckets most keepers into a single integer (a 0-100 scale does not
+    # help: gemma just quantizes onto 85/95 instead), so the TIEBREAK is what
+    # really orders the digest. Break ties by how many lab members want the
+    # paper, which is an editorial signal the judge's resolution can't blur,
+    # then by prestige, then by bi-encoder similarity.
+    items.sort(key=lambda x: (x["judgment"].get("rank_score",
+                                                x["judgment"].get("score", 0)),
+                              x["judgment"].get("n_interested", 0),
+                              _prestige_boost(x["paper"]),
+                              x["paper"].get("_sim", 0.0)),
+               reverse=True)
+    return items
+
+
+def _venue_key(paper: Dict) -> str:
+    """The feed a paper came from, ignoring any sub-category: `arxiv:cs.CL` and
+    `arxiv:cs.AI` are both `arxiv`."""
+    return (paper.get("source") or "").split(":", 1)[0].strip().lower()
+
+
+def _split_main(items: List[Dict]) -> Tuple[List[Dict], List[Dict]]:
+    """Take the top PAPER_CURATOR_MAX_MAIN_POST items, subject to two caps: at
+    most PAPER_CURATOR_MAX_PRESTIGE_IN_MAIN from prestige venues, and at most
+    PAPER_CURATOR_MAX_PER_VENUE_IN_MAIN from any one journal.
+
+    Capped papers are not dropped — they fall to the overflow thread. Both caps
+    exist because the judge's scale is coarse: most keepers tie at the threshold,
+    so the tiebreak, not the score, fills the main post. Prestige swept 9 of 10
+    slots while being 17% of eligible papers; and a journal that drops a whole
+    issue at once floods it the same way (a single Journal of Sociolinguistics
+    issue took 5 of 10 slots on both 2026-07-06 and 07-07). Preprint servers are
+    exempt: they publish continuously rather than in issues, so a run of arXiv
+    papers reflects the field, not one editor's batch."""
+    main: List[Dict] = []
+    overflow: List[Dict] = []
+    n_prestige = 0
+    per_venue: Counter = Counter()
+    for item in items:
+        prestige = bool(_prestige_boost(item["paper"]))
+        venue = _venue_key(item["paper"])
+        capped_venue = (PAPER_CURATOR_MAX_PER_VENUE_IN_MAIN is not None
+                        and venue not in PAPER_CURATOR_CONTINUOUS_SOURCES
+                        and per_venue[venue] >= PAPER_CURATOR_MAX_PER_VENUE_IN_MAIN)
+        room = len(main) < PAPER_CURATOR_MAX_MAIN_POST
+        if (room and not capped_venue
+                and (not prestige or n_prestige < PAPER_CURATOR_MAX_PRESTIGE_IN_MAIN)):
+            main.append(item)
+            n_prestige += prestige
+            per_venue[venue] += 1
+        else:
+            overflow.append(item)
+    return main, overflow
+
+
+def _title_key(paper: Dict) -> str:
+    """Normalized title, for collapsing the same paper across ids/versions."""
+    title = (paper.get("title") or "").casefold()
+    return " ".join("".join(c if c.isalnum() else " " for c in title).split())
+
+
+# "A Survey of X", "X: A Systematic Review", "a tutorial on X". Anchored to the
+# start of the title or to a subtitle after a colon, so the word has to be the
+# paper's own genre label — an empirical paper that merely runs a survey (common
+# in CSS, and wanted) says so in the body, not here. "Overview" is excluded on
+# purpose: "Overview of <shared task>" is useful to an NLP lab.
+# The article/qualifier is REQUIRED, not optional: a bare leading "Review of ..."
+# is usually a journal name ("Review of Economic Studies"), not a genre label.
+# Missing a real survey costs one mediocre digest slot; demoting real research
+# because its title starts with a journal name is worse, so this errs toward
+# under-matching and leaves the rest to the prompt.
+_SURVEY_RE = re.compile(
+    r"(^|:\s*)(a|an|the)\s+"
+    r"(comprehensive\s+|systematic\s+|brief\s+|short\s+|critical\s+)?"
+    r"(survey|review|tutorial|meta-analysis)\b",
+    re.IGNORECASE)
+
+
+def _is_survey(paper: Dict) -> bool:
+    return bool(_SURVEY_RE.search(paper.get("title") or ""))
+
+
+def _apply_survey_cap(paper: Dict, j: Dict) -> None:
+    """Clamp a literature review's per-member scores. See
+    PAPER_CURATOR_SURVEY_SCORE_CAP — the prompt asks for this and the judge
+    ignores it, so it is enforced here instead of hoped for."""
+    cap = PAPER_CURATOR_SURVEY_SCORE_CAP
+    if cap is None or not _is_survey(paper):
+        return
+    for info in (j.get("per_member") or {}).values():
+        info["score"] = min(info["score"], cap)
+    _regate(j, PAPER_CURATOR_TAG_SCORE_THRESHOLD)
+    if j.get("score") is not None:
+        j["score"] = min(j["score"], cap)
+
+
 def _prestige_boost(paper: Dict) -> int:
     """Points to add to this paper's per-member judge scores, or 0. Keyed by
     the sources.yml feed id; arxiv/osf sources carry a 'kind:detail' source so
@@ -247,11 +372,27 @@ def _apply_prestige(paper: Dict, j: Dict, threshold: int) -> None:
     """Mutate judgment `j` in place: bump every per-member score by the paper's
     prestige boost (capped at 10), then recompute relevant/tags/score/why with
     the same top-2 >= threshold rule the LLM aggregation uses. Runs uniformly
-    for the remote and local judge paths since both emit `per_member`."""
+    for the remote and local judge paths since both emit `per_member`.
+
+    The boost gates but does not RANK. `rank_score` keeps the judge's unboosted
+    verdict, and the final sort uses it so prestige cannot outrank a paper the
+    judge actually liked more. A +3 on the sort key meant a Nature paper judged 7
+    (-> 10) beat an arXiv paper judged 9; since the judge's ceiling is 9, prestige
+    venues took every main-post slot and arXiv was exiled to the overflow thread.
+    Prestige still breaks ties and still rescues borderline papers past the gate,
+    which is what it was added for."""
     boost = _prestige_boost(paper)
+    per_member = j.get("per_member") or {}
+    raw = max((i["score"] for i in per_member.values()),
+              default=(j.get("score") or 0))
+    j["rank_score"] = raw
     if not boost:
         return
-    per_member = j.get("per_member") or {}
+    # Prestige rescues a borderline paper; it does not overrule a rejection.
+    # See PAPER_CURATOR_PRESTIGE_RESCUE_FLOOR — without this, Nature news items
+    # nobody wanted were being boosted over the gate and leading the digest.
+    if raw < PAPER_CURATOR_PRESTIGE_RESCUE_FLOOR:
+        return
     if not per_member:
         # Offline/bi-encoder fallback has no per-member detail — bump the
         # flat score so prestige papers still sort ahead.
@@ -259,17 +400,29 @@ def _apply_prestige(paper: Dict, j: Dict, threshold: int) -> None:
         return
     for info in per_member.values():
         info["score"] = min(10, info["score"] + boost)
-    ranked = sorted(
-        ((name, info) for name, info in per_member.items()
-         if info["score"] >= threshold),
-        key=lambda x: -x[1]["score"],
-    )[:2]
+    _regate(j, threshold)
+
+
+def _regate(j: Dict, threshold: int) -> None:
+    """Recompute relevant/tags/score/why/n_interested from per_member, using the
+    same top-2 >= threshold rule as the LLM aggregation. Anything that adjusts a
+    per-member score (survey cap, prestige boost) must call this, or the gate
+    still reflects the scores from before the adjustment."""
+    per_member = j.get("per_member") or {}
+    if not per_member:
+        return
+    over = sorted(((name, info) for name, info in per_member.items()
+                   if info["score"] >= threshold),
+                  key=lambda x: -x[1]["score"])
+    j["n_interested"] = len(over)
+    ranked = over[:2]
+    j["relevant"] = bool(ranked)
     if ranked:
-        j["relevant"] = True
         j["tags"] = [name for name, _ in ranked]
         j["score"] = ranked[0][1]["score"]
         j["one_line_why"] = ranked[0][1]["why"]
     else:
+        j["tags"] = []
         j["score"] = max((i["score"] for i in per_member.values()),
                          default=j.get("score", 0))
 

@@ -98,13 +98,53 @@ PAPER_CURATOR_TAG_SCORE_THRESHOLD = 9
 # and final sort are applied — so they surface higher and tag more readily.
 # Tier 1 (flagship) gets a bigger bump than the tier-2 sister journals.
 PAPER_CURATOR_VENUE_PRESTIGE = {
-    "science": 3,
-    "nature": 3,
-    "pnas": 3,
-    "science-advances": 2,
-    "nature-human-behaviour": 2,
-    "pnas-nexus": 2,
+    "science": 2,
+    "nature": 2,
+    "pnas": 2,
+    "science-advances": 1,
+    "nature-human-behaviour": 1,
+    "pnas-nexus": 1,
 }
+
+# Hard cap on how many prestige-venue papers may take MAIN-post slots; the rest
+# fall to the overflow thread. This — not the boost size — is what actually
+# controls their share. Because the judge's scale is coarse, most keepers tie at
+# the threshold, so the tiebreak decides the whole main post: with prestige in
+# the tiebreak they took 9 of 10 slots (while being only 17% of the papers that
+# passed the gate), and dropping the boost from 3/2 to 1/1 changed that by
+# exactly zero. Measured 2026-07-13 on a 78-paper gate-passing set; cap 3 yields
+# roughly 3 prestige / 6 arXiv / 1 other. Set high to disable.
+PAPER_CURATOR_MAX_PRESTIGE_IN_MAIN = 3
+
+# A prestige boost may only rescue a paper whose UNBOOSTED score already reaches
+# this floor. Without it the boost manufactures a tag out of nothing: Nature's
+# feed carries news and editorials, and on 2026-07-07 "Save Hubble: the race to
+# preserve the space telescope kicks off" drew per-member scores of
+# [7,3,2,2,1,1,1,0] — the judge correctly saw that nobody in an NLP/CSS lab wants
+# a space-telescope funding editorial — and the +2 Nature boost lifted that 7 to a
+# 9, tagged it, and led the digest with it. With the floor at threshold-1, the
+# boost can still rescue a Science/Nature paper the judge nearly tagged (8 -> 9),
+# which is what it was added for, but cannot resurrect one the judge rejected.
+PAPER_CURATOR_PRESTIGE_RESCUE_FLOOR = PAPER_CURATOR_TAG_SCORE_THRESHOLD - 1
+
+# Hard cap on how many MAIN-post slots any single journal may take; the rest fall
+# to the overflow thread. A journal publishes an issue all at once, so on the day
+# it lands it can flood the digest: one Journal of Sociolinguistics issue took 5
+# of the 10 slots on both 2026-07-06 and 2026-07-07. Preprint servers below are
+# exempt — they publish continuously, so a run of arXiv papers reflects the
+# field rather than one editor's batch. Set to None to disable.
+PAPER_CURATOR_MAX_PER_VENUE_IN_MAIN = 3
+PAPER_CURATOR_CONTINUOUS_SOURCES = {"arxiv", "osf", "biorxiv", "medrxiv"}
+
+# Literature reviews are capped at this score. The judge prompt already says to
+# cap them, but a 4B model does not reliably obey: gemma scored "A Survey on LLM
+# Watermarking: Theory and Deployment" a 10 and put it second in the digest. The
+# pattern matches 16 of 3194 archived pool papers, all of them genuine reviews /
+# meta-analyses. It deliberately does NOT match "Overview of <shared task>" (an
+# NLP lab wants those) and does not fire on empirical work that merely uses
+# survey methodology — "survey" must appear as the paper's own genre label.
+# Set to None to disable and trust the prompt alone.
+PAPER_CURATOR_SURVEY_SCORE_CAP = 4
 
 # Broad multidisciplinary journals whose RSS carries no real abstract (just
 # boilerplate), so the bi-encoder ranks them on title alone. To avoid sending
@@ -121,6 +161,10 @@ PAPER_CURATOR_TITLE_FLOOR_SOURCES = {
 PAPER_CURATOR_TITLE_SIM_FLOOR = 0.55
 
 PAPER_CURATOR_BIENCODER = "BAAI/bge-small-en-v1.5"
+# Ollama is disabled: when the vLLM endpoint and the SSH remote judge are both
+# unavailable, skip Ollama entirely and let the caller fall back to bi-encoder
+# ranking. Flip to True to re-enable the local Ollama judge.
+PAPER_CURATOR_USE_OLLAMA = False
 PAPER_CURATOR_OLLAMA_HOST = "http://localhost:11434"
 PAPER_CURATOR_OLLAMA_MODEL = "qwen3.6:35b-a3b"   # confirm via paper_curator.bench
 PAPER_CURATOR_OLLAMA_FALLBACK = "gemma4:26b"
@@ -134,14 +178,35 @@ PAPER_CURATOR_LAB_URL = "https://blablablab.si.umich.edu/"
 PAPER_CURATOR_DRY_RUN = False                    # if True, scheduled runs print blocks instead of posting
 PAPER_CURATOR_QUIET_DAY_NOTE = False             # if False, no message on empty days
 
-# Persistent vLLM HTTP endpoint (OpenAI-compatible, e.g. `vllm serve` on burger).
-# This is the *preferred* judge backend: if a server is live here at digest time
-# it's used instead of the per-run SSH+vLLM launch below and instead of Ollama —
-# no GPU wait, no model load, just HTTP. Probed each run via GET /v1/models; if
-# the probe fails the code silently falls through to the SSH path, then Ollama.
-# Set PAPER_CURATOR_VLLM_ENDPOINT = "" to disable the probe entirely.
-PAPER_CURATOR_VLLM_ENDPOINT = "http://burger.si.umich.edu:8001"
-PAPER_CURATOR_VLLM_ENDPOINT_MODEL = ""        # "" = auto-detect served model via /v1/models
+# Persistent vLLM HTTP endpoints (OpenAI-compatible, e.g. `vllm serve` on burger).
+# This is the preferred judge backend: no GPU wait, no per-run model load, just
+# HTTP. (endpoint, model) pairs are tried IN ORDER; the first one that is live AND
+# serves exactly the named model wins. Probed each run via GET /v1/models. Set to
+# [] to disable the probe and fall through to the SSH path.
+#
+# The model is PINNED on purpose. With auto-detect the judge adopts whatever
+# happens to be on that port, and on 2026-07-10 that became a general-purpose
+# gemma server started for unrelated work. Under the old band-style rubric its
+# score ceiling was 8 — below the tag threshold of 9 — so it could not tag
+# anything and the digest came out empty for three days, silently.
+#
+# Only list models whose score scale has been calibrated against
+# PAPER_CURATOR_TAG_SCORE_THRESHOLD:
+#     python -m paper_curator.calibrate --endpoint <url> --model <id>
+# An unlisted model is REFUSED — bi-encoder ranking still posts a sane digest,
+# whereas an uncalibrated judge silently posts an empty one.
+#
+# gemma-4-E2B was validated on 2026-07-13 by replaying 23,896 historical
+# (paper, member) pairs from runs/ — the judgments behind the digests the lab
+# actually accepted (Jun 5 - Jul 8, then produced by Qwen3.5-4B). With the
+# anchored + base-rate prompt it tags 3.5% of the pool vs that baseline's 2.9%,
+# separates clear matches from unrelated papers near-perfectly (AUC 0.997), and
+# recalls 61% of the baseline's picks — the misses are nearly all papers it put
+# at 7-8, i.e. it sets the cut line slightly differently rather than judging
+# differently.
+PAPER_CURATOR_VLLM_ENDPOINTS = [
+    ("http://burger.si.umich.edu:8001", "google/gemma-4-E2B-it"),
+]
 PAPER_CURATOR_VLLM_ENDPOINT_PROBE_TIMEOUT = 5 # seconds for the liveness probe
 PAPER_CURATOR_VLLM_ENDPOINT_TIMEOUT = 120     # per-request seconds
 PAPER_CURATOR_VLLM_ENDPOINT_CONCURRENCY = 16  # parallel requests to the server
@@ -153,7 +218,7 @@ PAPER_CURATOR_VLLM_ENDPOINT_CONCURRENCY = 16  # parallel requests to the server
 PAPER_CURATOR_USE_REMOTE = True
 PAPER_CURATOR_REMOTE_HOST = "burger.si.umich.edu"
 PAPER_CURATOR_REMOTE_PYTHON = "/opt/anaconda/bin/python"  # interpreter on the remote that has vllm installed
-PAPER_CURATOR_REMOTE_MODEL = "Qwen/Qwen3.5-4B"  # HF id; vLLM downloads + caches on first run
+PAPER_CURATOR_REMOTE_MODEL = "google/gemma-4-E2B-it"  # HF id; vLLM downloads + caches on first run
 PAPER_CURATOR_REMOTE_MIN_GPU_FREE_GB = 16        # require this much free VRAM on the chosen GPU
 PAPER_CURATOR_REMOTE_MAX_GPU_UTIL = 10           # require utilization <= this percent
 PAPER_CURATOR_REMOTE_TIMEOUT = 1800              # seconds for the full remote run; must

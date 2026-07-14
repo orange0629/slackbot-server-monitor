@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 from config import (
     PAPER_CURATOR_OLLAMA_FALLBACK,
@@ -23,10 +23,10 @@ from config import (
     PAPER_CURATOR_OLLAMA_MODEL,
     PAPER_CURATOR_OLLAMA_TIMEOUT,
     PAPER_CURATOR_TAG_SCORE_THRESHOLD,
+    PAPER_CURATOR_USE_OLLAMA,
     PAPER_CURATOR_USE_REMOTE,
-    PAPER_CURATOR_VLLM_ENDPOINT,
+    PAPER_CURATOR_VLLM_ENDPOINTS,
     PAPER_CURATOR_VLLM_ENDPOINT_CONCURRENCY,
-    PAPER_CURATOR_VLLM_ENDPOINT_MODEL,
     PAPER_CURATOR_VLLM_ENDPOINT_PROBE_TIMEOUT,
     PAPER_CURATOR_VLLM_ENDPOINT_TIMEOUT,
 )
@@ -34,30 +34,91 @@ from config import (
 logger = logging.getLogger(__name__)
 
 
+# Per-integer anchors, not bands. Band rubrics ("0-4 / 5-7 / 8 / 9-10") make
+# small models emit only the band EDGES — gemma-4-E2B answered 0/2/5/8 and never
+# once produced a 9, which silently emptied the digest under a threshold of 9.
+# Anchoring every integer and naming the in-between values restores the range.
+# Per-integer anchors, NOT bands. Under a band rubric ("9-10 / 8 / 5-7 / 0-4") a
+# small model emits only the band EDGES: gemma-4-E2B answered 0/2/5/8 and never a
+# 9, so with a threshold of 9 it tagged nothing and the digest went empty. Qwen
+# tolerated bands, which hid the fragility until the served model changed.
+#
+# The base-rate paragraph matters as much as the anchors. Without it gemma scored
+# 0 on ~1% of pairs (vs 66% for the model it replaces) — it had no sense that the
+# feed is mostly irrelevant, and compressed everything into 3-9. Stating the prior
+# raised recall of the accepted baseline's picks from 53% to 61% on 23k replayed
+# historical pairs, and restored real use of the bottom of the scale.
 SYSTEM = (
-    "You judge whether a research paper would be useful today to someone "
-    "whose research focus is the one stated. Be VERY strict — when in doubt, "
-    "score lower. Most papers should score 0-5; reserve 8+ for unambiguous "
-    "matches the focus-holder would clearly want to read.\n"
-    "Score guide (0-10):\n"
-    " 9-10 = the paper IS the focus area: directly studies it as its central "
-    "contribution, and the focus-holder would reliably read it.\n"
-    " 8    = clear and substantive match; the focus-holder would almost "
-    "certainly read it. Use only when the methodological or empirical core "
-    "of the paper directly engages the focus, not just the topic area.\n"
-    " 5-7  = related but not a clear match (adjacent subfield, partial "
-    "overlap, or applies the focus to an unrelated problem).\n"
-    " 0-4  = tangential, keyword-only match (e.g. 'mentions LLMs' without "
-    "engaging the focus), or a survey/tutorial/review/comprehensive guide/"
-    "position paper.\n"
-    "If you are not confident the focus-holder would actively want to read "
-    "this paper, score <= 7.\n"
-    "Quote a specific phrase or claim from the paper in your `why`.\n"
-    "/no_think"
+    "You rate how useful a research paper is to a researcher with a stated "
+    "research focus.\n"
+    "IMPORTANT PRIOR: this feed is a firehose of new papers across all of CS and "
+    "the social sciences. For any given focus, the LARGE MAJORITY of papers are "
+    "irrelevant. A paper picked at random should score 0-2. Scoring 9 or 10 means "
+    "you are asserting the focus-holder would put it on their reading list this "
+    "week — that should be rare.\n"
+    "Use the FULL 0-10 scale — every integer is available and you are expected to "
+    "use the in-between values (1,3,4,6,7,9), not just round numbers.\n"
+    "Anchor each integer:\n"
+    " 10 = the paper's central contribution IS this focus.\n"
+    "  9 = directly about the focus; would certainly be read.\n"
+    "  8 = substantively engages the focus, though not its central topic.\n"
+    "  7 = strong overlap; would likely be read.\n"
+    "  6 = clear adjacency; might be read.\n"
+    "  5 = same broad subfield, different problem.\n"
+    "  4 = loose thematic link.\n"
+    "  3 = shares only methods or data, not the research question.\n"
+    "  2 = keyword-level overlap only.\n"
+    "  1 = same discipline, nothing more.\n"
+    "  0 = unrelated.\n"
+    "Ask yourself: is this paper ABOUT the focus, or does it merely TOUCH it? "
+    "Merely touching it is a 5 at most.\n"
+    "Cap a survey / tutorial / review / position paper at 4 unless the focus "
+    "is itself about surveys.\n"
+    "Pick the single integer whose anchor fits best. If torn between two "
+    "anchors, pick the one you lean toward rather than defaulting to a round "
+    "number.\n"
+    "Quote a specific phrase or claim from the paper in your `why`."
 )
+
+# Sent as `response_format`, but do NOT assume it is enforced: gemma-4-E2B still
+# wraps the reply in ```json fences, so the fence-stripping fallback in
+# _judge_one_endpoint is load-bearing, not belt-and-braces. What the schema does
+# buy is keeping a reasoning model (Qwen3.5) from spending its whole token budget
+# on a "Thinking Process:" preamble. Either way a malformed reply must RAISE:
+# the old parser scored it 0 — indistinguishable from "irrelevant" — which is how
+# a judge emitting no JSON at all went unnoticed for days.
+JUDGMENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "score": {"type": "integer", "minimum": 0, "maximum": 10},
+        "why": {"type": "string"},
+    },
+    "required": ["score", "why"],
+    "additionalProperties": False,
+}
+
+# member_interests.yml invites negative themes ("Not interested in pure-vision
+# papers"). Asked as a RESEARCH FOCUS those invert — the judge would score
+# pure-vision papers HIGH. Route them to an exclusion clause instead.
+_NEGATIVE_PREFIXES = ("not interested", "no interest", "not relevant",
+                      "avoid", "exclude", "uninterested")
+
+
+def _is_negative_theme(theme: str) -> bool:
+    return theme.strip().lower().startswith(_NEGATIVE_PREFIXES)
 
 
 def _interest_themes(raw) -> List[str]:
+    """Positive themes only — each becomes its own RESEARCH FOCUS query."""
+    return [t for t in _all_themes(raw) if not _is_negative_theme(t)]
+
+
+def _exclusion_themes(raw) -> List[str]:
+    """Negative themes, surfaced to the judge as things to score DOWN."""
+    return [t for t in _all_themes(raw) if _is_negative_theme(t)]
+
+
+def _all_themes(raw) -> List[str]:
     if not raw:
         return []
     if isinstance(raw, list):
@@ -66,16 +127,22 @@ def _interest_themes(raw) -> List[str]:
     return [p for p in parts if p]
 
 
-def _user_prompt(paper: Dict, theme: str) -> str:
+def _user_prompt(paper: Dict, theme: str, exclusions: Sequence[str] = ()) -> str:
     """Paper-first / theme-last so any prefix-caching machinery upstream can
     reuse the SYSTEM + PAPER block across themes."""
+    excl = ""
+    if exclusions:
+        excl = ("\nThe focus-holder has said they do NOT want: "
+                + "; ".join(exclusions)
+                + ". If the paper is mainly one of these, score it 0-2.\n")
     return (
         f"PAPER\n"
         f"title: {paper.get('title','')}\n"
         f"abstract: {paper.get('abstract','')[:1500]}\n"
         f"venue: {paper.get('source','')}\n"
         f"\n---\n\n"
-        f"RESEARCH FOCUS: {theme}\n\n"
+        f"RESEARCH FOCUS: {theme}\n"
+        f"{excl}\n"
         "Respond with strict JSON only:\n"
         '{"score": 0-10, "why": "max 10 words; quote a specific phrase from '
         'the paper"}'
@@ -89,13 +156,14 @@ def _chat_no_think(client, **kwargs):
         return client.chat(**kwargs)
 
 
-def _judge_one(client, model: str, paper: Dict, theme: str) -> Dict:
+def _judge_one(client, model: str, paper: Dict, theme: str,
+               exclusions: Sequence[str] = ()) -> Dict:
     resp = _chat_no_think(
         client,
         model=model,
         messages=[
             {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": _user_prompt(paper, theme)},
+            {"role": "user", "content": _user_prompt(paper, theme, exclusions)},
         ],
         format="json",
         options={"num_ctx": 4096, "temperature": 0.2},
@@ -141,6 +209,11 @@ def _aggregate(papers: List[Dict],
             "relevant": bool(top),
             "score": best_score,
             "tags": tags,
+            # `tags` is capped at 2, so it cannot carry breadth. The judge's scale
+            # is coarse enough that most keepers tie at the threshold, and the
+            # tiebreak is what actually picks the main post — so record how many
+            # members want this paper and let that do the work.
+            "n_interested": len(candidates),
             "one_line_why": best_why,
             "per_member": per_member,
         })
@@ -148,33 +221,34 @@ def _aggregate(papers: List[Dict],
 
 
 def _member_triples(papers: List[Dict], members: List[Dict]) -> List[tuple]:
-    """(paper_idx, member_name, theme, paper) work units in paper-major order.
+    """(paper_idx, member_name, theme, paper, exclusions) units, paper-major.
 
     Paper-major so a prefix-caching backend reuses the SYSTEM+PAPER prefix across
     the themes asked of one paper. Members without interests are skipped; returns
     [] when no member has any theme (caller then does bi-encoder-only)."""
-    member_themes = [(m["name"], _interest_themes(m.get("interests")))
+    member_themes = [(m["name"], _interest_themes(m.get("interests")),
+                      tuple(_exclusion_themes(m.get("interests"))))
                      for m in members]
-    member_themes = [(n, ts) for n, ts in member_themes if ts]
+    member_themes = [(n, ts, ex) for n, ts, ex in member_themes if ts]
     triples: List[tuple] = []
     for p_idx, p in enumerate(papers):
-        for name, themes in member_themes:
+        for name, themes, excl in member_themes:
             for theme in themes:
-                triples.append((p_idx, name, theme, p))
+                triples.append((p_idx, name, theme, p, excl))
     return triples
 
 
 def _run_fanout(triples, judge_one, max_workers, max_failures, label):
-    """Judge every triple concurrently via judge_one(paper, theme) -> {score,why}.
+    """Judge every triple concurrently via judge_one(paper, theme, excl).
 
     Bails out to None after `max_failures` consecutive failures — a backend that
     is down or wedged would otherwise grind through hundreds of papers at the
     per-request timeout (exactly what once hung the whole bot). Returns the list
     of (paper_idx, name, theme, score, why) rows, or None if it aborted."""
     def _judge_triple(tr):
-        _, _, theme, paper = tr
+        _, _, theme, paper, excl = tr
         try:
-            return tr, judge_one(paper, theme)
+            return tr, judge_one(paper, theme, excl)
         except Exception as e:
             logger.debug("%s judge failed: %s", label, e)
             return tr, None
@@ -184,7 +258,7 @@ def _run_fanout(triples, judge_one, max_workers, max_failures, label):
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
         futures = {ex.submit(_judge_triple, tr): tr for tr in triples}
         for fut in as_completed(futures):
-            (p_idx, name, theme, _), j = fut.result()
+            (p_idx, name, theme, _, _), j = fut.result()
             if j is None:
                 consecutive += 1
                 if consecutive >= max_failures:
@@ -217,20 +291,27 @@ def _endpoint_model(base: str) -> Optional[str]:
     return None
 
 
-def _judge_one_endpoint(base: str, model: str, paper: Dict, theme: str) -> Dict:
+def _judge_one_endpoint(base: str, model: str, paper: Dict, theme: str,
+                        exclusions: Sequence[str] = ()) -> Dict:
     """One (paper, theme) judgment via an OpenAI-compatible /v1/chat/completions.
 
-    No `response_format` is sent (older vLLM builds reject it); the prompt already
-    demands strict JSON and we parse leniently to tolerate any wrapping prose."""
+    `response_format` pins the reply to JUDGMENT_SCHEMA via vLLM guided decoding.
+    Without it a reasoning model (Qwen3.5) spends the whole token budget on a
+    "Thinking Process:" preamble and never emits JSON — which the old lenient
+    parser turned into score 0, i.e. a silent "irrelevant" for every paper. A
+    malformed reply now raises, so _run_fanout counts it as a real failure."""
     import requests  # lazy import
     payload = {
         "model": model,
         "messages": [
             {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": _user_prompt(paper, theme)},
+            {"role": "user", "content": _user_prompt(paper, theme, exclusions)},
         ],
         "temperature": 0.2,
-        "max_tokens": 512,
+        "max_tokens": 256,
+        "response_format": {"type": "json_schema",
+                            "json_schema": {"name": "judgment",
+                                            "schema": JUDGMENT_SCHEMA}},
     }
     r = requests.post(base.rstrip("/") + "/v1/chat/completions", json=payload,
                      timeout=PAPER_CURATOR_VLLM_ENDPOINT_TIMEOUT)
@@ -239,24 +320,45 @@ def _judge_one_endpoint(base: str, model: str, paper: Dict, theme: str) -> Dict:
     try:
         data = json.loads(content)
     except json.JSONDecodeError:
+        # Gemma's chat template still wraps guided output in ```json fences.
         i, k = content.find("{"), content.rfind("}")
         data = json.loads(content[i:k + 1]) if 0 <= i < k else {}
-    return {"score": int(data.get("score", 0)),
+    return {"score": int(data["score"]),
             "why": str(data.get("why", ""))[:200]}
+
+
+def _pick_endpoint() -> Optional[tuple]:
+    """First configured endpoint that is live AND serves exactly its pinned model.
+
+    A live server running an unpinned model is REFUSED, not used: judging with an
+    uncalibrated model is worse than not judging, because bi-encoder ranking still
+    posts a sane digest whereas a miscalibrated judge silently posts an empty one.
+    That is precisely the failure that emptied the digest from 2026-07-10."""
+    for base, want in PAPER_CURATOR_VLLM_ENDPOINTS:
+        base = (base or "").strip()
+        if not base:
+            continue
+        served = _endpoint_model(base)
+        if not served:
+            continue
+        if served != want:
+            logger.error("vllm endpoint %s serves %s, not the calibrated %s; "
+                         "refusing it", base, served, want)
+            continue
+        return base, want
+    return None
 
 
 def judge_via_endpoint(papers: List[Dict],
                        members: List[Dict]) -> Optional[List[Optional[Dict]]]:
-    """Judge via a live persistent vLLM HTTP server (e.g. burger:8001).
+    """Judge via a live persistent vLLM HTTP server (e.g. burger:8002).
 
-    Returns a per-paper aligned list on success, or None when the endpoint is
-    unset/down so the caller falls through to the SSH path, then Ollama."""
-    base = (PAPER_CURATOR_VLLM_ENDPOINT or "").strip()
-    if not base:
+    Returns a per-paper aligned list on success, or None when no calibrated
+    endpoint is live, so the caller falls through to bi-encoder ranking."""
+    picked = _pick_endpoint()
+    if not picked:
         return None
-    model = PAPER_CURATOR_VLLM_ENDPOINT_MODEL.strip() or _endpoint_model(base)
-    if not model:
-        return None
+    base, model = picked
     triples = _member_triples(papers, members)
     if not triples:
         return [None] * len(papers)
@@ -264,22 +366,49 @@ def judge_via_endpoint(papers: List[Dict],
                 base, model, len(papers), len(triples))
     rows = _run_fanout(
         triples,
-        lambda paper, theme: _judge_one_endpoint(base, model, paper, theme),
+        lambda paper, theme, excl: _judge_one_endpoint(base, model, paper,
+                                                       theme, excl),
         max_workers=PAPER_CURATOR_VLLM_ENDPOINT_CONCURRENCY,
         max_failures=PAPER_CURATOR_OLLAMA_MAX_FAILURES,
         label="vllm-endpoint")
     if rows is None:
         return None
+    _log_score_health(rows, model)
     return _aggregate(papers, rows, PAPER_CURATOR_TAG_SCORE_THRESHOLD)
+
+
+def _log_score_health(rows, model: str) -> None:
+    """Surface the score distribution every run.
+
+    A judge that never reaches the tag threshold produces an empty digest that
+    looks exactly like a quiet day. gemma-4-E2B did this for three days: its
+    ceiling was 8 against a threshold of 9, and nothing in the logs said so."""
+    scores = [s for _, _, _, s, _ in rows]
+    if not scores:
+        return
+    failed = sum(1 for _, _, _, _, w in rows if w == "(judge failed)")
+    hist = {s: scores.count(s) for s in sorted(set(scores))}
+    over = sum(1 for s in scores if s >= PAPER_CURATOR_TAG_SCORE_THRESHOLD)
+    logger.info("judge scores (%s): max=%d hist=%s; %d/%d prompts >= threshold %d"
+                "%s", model, max(scores), hist, over, len(scores),
+                PAPER_CURATOR_TAG_SCORE_THRESHOLD,
+                f"; {failed} failed" if failed else "")
+    if max(scores) < PAPER_CURATOR_TAG_SCORE_THRESHOLD:
+        logger.error(
+            "judge ceiling %d is BELOW tag threshold %d — this model cannot tag "
+            "anything and the digest will be empty. Recalibrate "
+            "PAPER_CURATOR_TAG_SCORE_THRESHOLD for %s.",
+            max(scores), PAPER_CURATOR_TAG_SCORE_THRESHOLD, model)
 
 
 def judge_papers(papers: List[Dict], members: List[Dict]) -> List[Optional[Dict]]:
     """Returns a list aligned to `papers`. None = LLM failed for that paper.
 
-    Backend preference: a live persistent vLLM HTTP endpoint
-    (PAPER_CURATOR_VLLM_ENDPOINT) -> per-run SSH+vLLM (PAPER_CURATOR_USE_REMOTE)
-    -> local Ollama. Final fallback is None for every paper, which the caller
-    treats as 'LLM offline -> bi-encoder ranking only'."""
+    Backend preference: the first live+calibrated vLLM HTTP endpoint from
+    PAPER_CURATOR_VLLM_ENDPOINTS -> per-run SSH+vLLM (PAPER_CURATOR_USE_REMOTE).
+    Ollama is opt-in via PAPER_CURATOR_USE_OLLAMA and stays off. Final fallback is
+    None for every paper, which the caller treats as 'LLM offline -> bi-encoder
+    ranking only'."""
     if not papers:
         return []
 
@@ -291,15 +420,25 @@ def judge_papers(papers: List[Dict], members: List[Dict]) -> List[Optional[Dict]
     except Exception as e:
         logger.warning("vllm endpoint judge errored (%s); falling back", e)
 
+    ollama_note = "Ollama" if PAPER_CURATOR_USE_OLLAMA else "bi-encoder ranking"
     if PAPER_CURATOR_USE_REMOTE:
         try:
             from .remote_dispatch import judge_remotely
             remote = judge_remotely(papers, members)
             if remote is not None:
                 return [r for r in remote]
-            logger.info("remote judge unavailable; falling back to Ollama")
+            logger.info("remote judge unavailable; falling back to %s",
+                        ollama_note)
         except Exception as e:
-            logger.warning("remote judge errored (%s); falling back to Ollama", e)
+            logger.warning("remote judge errored (%s); falling back to %s",
+                           e, ollama_note)
+
+    # Ollama is opt-in. When disabled, return all-None so the caller ranks by
+    # bi-encoder similarity rather than spinning up the local Ollama judge.
+    if not PAPER_CURATOR_USE_OLLAMA:
+        logger.info("Ollama disabled; LLM judging skipped "
+                    "(bi-encoder ranking only)")
+        return [None] * len(papers)
 
     try:
         import ollama  # lazy import
@@ -319,14 +458,15 @@ def judge_papers(papers: List[Dict], members: List[Dict]) -> List[Optional[Dict]
     primary = PAPER_CURATOR_OLLAMA_MODEL
     fallback = PAPER_CURATOR_OLLAMA_FALLBACK
 
-    def _ollama_judge(paper: Dict, theme: str) -> Dict:
+    def _ollama_judge(paper: Dict, theme: str,
+                      exclusions: Sequence[str] = ()) -> Dict:
         """Primary model, then fallback model. A raise propagates to _run_fanout,
         which counts it toward the consecutive-failure abort threshold."""
         try:
-            return _judge_one(client, primary, paper, theme)
+            return _judge_one(client, primary, paper, theme, exclusions)
         except Exception as e:
             logger.debug("ollama primary failed (%s): %s", primary, e)
-        return _judge_one(client, fallback, paper, theme)
+        return _judge_one(client, fallback, paper, theme, exclusions)
 
     rows = _run_fanout(triples, _ollama_judge, max_workers=2,
                        max_failures=PAPER_CURATOR_OLLAMA_MAX_FAILURES, label="ollama")
