@@ -89,7 +89,32 @@ PAPER_CURATOR_MAX_TAGS_PER_MEMBER = 2
 # focus is THEME care about this paper?" for each interest line. A member is
 # only @-tagged if at least one of their themes scores >= this on a 0-10 scale.
 # Higher = stricter (fewer tags, more silence on weak fits).
-PAPER_CURATOR_TAG_SCORE_THRESHOLD = 9
+#
+# The right value is MODEL-SPECIFIC — it is a point on whatever scale the served
+# model actually uses, not an absolute. gemma-4-12B-qat's scale runs one integer
+# BELOW gemma-4-E2B's: its ceiling is 9 (it never emitted a 10 in 6,000 judgments,
+# and even the lab's own papers cap at 9 on the calibration gold set), so its 9
+# is what the E2B called 10 — vanishingly rare — and its 8 is a strong match.
+#
+# Measured on TODAY's real candidate pool (147 papers x every member theme = the
+# production fan-out, so these rates ARE what the scheduled run sees):
+#
+#            prompts>=t   tagged   digest   gold: pos kept   easy negs in
+#     thr 9    2/5733        2        2         11/20            0/15
+#     thr 8   29/5733       25       10         14/20            0/15
+#     thr 7   ...           48       10          -                -
+#
+# So 9 near-empties the digest on this model (that IS the 2-pick day observed on
+# 2026-07-22) and 8 is the correct gate: a full 10-paper post, the lab's own
+# papers recovered 14/20, and every easy negative still rejected. Surveys are
+# held out separately by PAPER_CURATOR_SURVEY_SCORE_CAP, not by the gate.
+#
+# CAUTION on measuring this: score the FULL theme fan-out per paper. The archived
+# runs/ per_member records keep only each member's BEST theme, so sampling them
+# overstates the tag rate ~10x and will fool you into setting the gate too high
+# (it briefly set this to 9). llm._log_score_health warns when too few prompts
+# clear the gate. Re-run paper_curator.calibrate before changing this or the model.
+PAPER_CURATOR_TAG_SCORE_THRESHOLD = 8
 
 # Prestige-venue boost. Keyed by paper["source"] (the sources.yml feed id).
 # Papers from these venues are (1) force-included past the bi-encoder gate so
@@ -196,16 +221,26 @@ PAPER_CURATOR_QUIET_DAY_NOTE = False             # if False, no message on empty
 # An unlisted model is REFUSED — bi-encoder ranking still posts a sane digest,
 # whereas an uncalibrated judge silently posts an empty one.
 #
-# gemma-4-E2B was validated on 2026-07-13 by replaying 23,896 historical
-# (paper, member) pairs from runs/ — the judgments behind the digests the lab
-# actually accepted (Jun 5 - Jul 8, then produced by Qwen3.5-4B). With the
-# anchored + base-rate prompt it tags 3.5% of the pool vs that baseline's 2.9%,
-# separates clear matches from unrelated papers near-perfectly (AUC 0.997), and
-# recalls 61% of the baseline's picks — the misses are nearly all papers it put
-# at 7-8, i.e. it sets the cut line slightly differently rather than judging
-# differently.
+# Models are validated by replaying historical (paper, member) pairs from runs/
+# — the judgments behind the digests the lab actually accepted (Jun 5 - Jul 8,
+# produced by Qwen3.5-4B). Measured on 6,000 pairs with the anchored + base-rate
+# prompt (ranking quality is what these compare — see the tag-rate CAUTION on
+# PAPER_CURATOR_TAG_SCORE_THRESHOLD before reading any absolute rate off runs/):
+#
+#                    AUC vs unrelated   AUC vs adjacent   ceiling   survey rule
+#   gemma-4-E2B           0.997             0.89            10       ignores it
+#   gemma-4-12B-qat       0.999             0.951            9       obeys it
+#
+# The 12B quant is the better judge on the axis that matters: telling an ADJACENT
+# paper from a real match (0.951 vs 0.89). Anyone can reject an unrelated paper.
+# It also obeys the rubric the 4B ignored — it caps surveys at 4 unprompted — and
+# returned clean JSON on 6,000/6,000 calls.
+#
+# Its ceiling is 9 (never a 10 in 6,000 judgments), so its whole scale sits one
+# integer below the E2B's and the tag threshold moves with it: 8, not 9. See
+# PAPER_CURATOR_TAG_SCORE_THRESHOLD.
 PAPER_CURATOR_VLLM_ENDPOINTS = [
-    ("http://burger.si.umich.edu:8001", "google/gemma-4-E2B-it"),
+    ("http://burger.si.umich.edu:8001", "google/gemma-4-12B-it-qat-w4a16-ct"),
 ]
 PAPER_CURATOR_VLLM_ENDPOINT_PROBE_TIMEOUT = 5 # seconds for the liveness probe
 PAPER_CURATOR_VLLM_ENDPOINT_TIMEOUT = 120     # per-request seconds

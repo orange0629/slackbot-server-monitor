@@ -33,11 +33,16 @@ from config import (
 
 logger = logging.getLogger(__name__)
 
+# Warn below this fraction of prompts clearing the tag gate, measured on the FULL
+# production fan-out (every member theme per paper). At the calibrated threshold
+# gemma-4-12B-qat clears ~0.5% of prompts on a normal day; the band-prompt outage
+# was 0.10% and an empty digest is 0.03%. Set an order of magnitude under the
+# working rate so a normal thin day stays quiet and only a real collapse trips it.
+# (Do NOT calibrate this off runs/ per_member records — they overstate the rate
+# ~10x; see PAPER_CURATOR_TAG_SCORE_THRESHOLD.)
+_THIN_TAG_RATE = 0.0015
 
-# Per-integer anchors, not bands. Band rubrics ("0-4 / 5-7 / 8 / 9-10") make
-# small models emit only the band EDGES — gemma-4-E2B answered 0/2/5/8 and never
-# once produced a 9, which silently emptied the digest under a threshold of 9.
-# Anchoring every integer and naming the in-between values restores the range.
+
 # Per-integer anchors, NOT bands. Under a band rubric ("9-10 / 8 / 5-7 / 0-4") a
 # small model emits only the band EDGES: gemma-4-E2B answered 0/2/5/8 and never a
 # 9, so with a threshold of 9 it tagged nothing and the digest went empty. Qwen
@@ -399,6 +404,20 @@ def _log_score_health(rows, model: str) -> None:
             "anything and the digest will be empty. Recalibrate "
             "PAPER_CURATOR_TAG_SCORE_THRESHOLD for %s.",
             max(scores), PAPER_CURATOR_TAG_SCORE_THRESHOLD, model)
+    elif over < _THIN_TAG_RATE * len(scores):
+        # A ceiling that merely SITS ON the threshold is nearly as fragile as one
+        # below it, and it fails silently in the same way: the digest just gets
+        # short. gemma-4-12B-qat tops out at exactly 9, so there is no headroom
+        # left to absorb any further drift in the scale. Warn on the observable
+        # symptom (too few prompts clearing the gate) rather than on the ceiling,
+        # so this catches a model that quietly gets stricter as well as one that
+        # cannot reach the gate at all.
+        logger.warning(
+            "judge tagged only %d/%d prompts (%.2f%%) at threshold %d; ceiling "
+            "was %d. Expect a short digest. If this persists, recalibrate %s "
+            "(python -m paper_curator.calibrate).",
+            over, len(scores), 100.0 * over / len(scores),
+            PAPER_CURATOR_TAG_SCORE_THRESHOLD, max(scores), model)
 
 
 def judge_papers(papers: List[Dict], members: List[Dict]) -> List[Optional[Dict]]:
