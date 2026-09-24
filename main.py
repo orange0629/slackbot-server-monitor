@@ -30,6 +30,8 @@ from config import (
     ENABLE_PAPER_MONITOR,
     ENABLE_PAPER_CURATOR, PAPER_CURATOR_POST_TIME, PAPER_CURATOR_DRY_RUN,
     PAPER_CURATOR_WEEKDAYS,
+    ENABLE_GPU_ERR_MONITORING, GPU_ERR_SERVERS, GPU_ERR_ALERT_USERS, GPU_ERR_REMINDER_HOURS,
+    GPU_ERR_AUTO_DRAIN, GPU_ERR_DRAIN_CMD,
 )
 from paper_monitor import handle_paper_message
 try:
@@ -40,6 +42,7 @@ from config_secret import SLACK_TOKEN, SLACK_APP_TOKEN, require_slack_tokens
 require_slack_tokens()
 import disk_scan
 import re
+import shlex
 import threading
 import traceback
 import concurrent.futures
@@ -241,14 +244,19 @@ def get_gpu_snapshot(server: str = "localhost") -> Dict[str, Dict[str, Any]]:
 
     gpu_map = {}  # uuid -> info
     for line in gpu_info_lines:
-        gpu_index, uuid, mem_total, mem_used, util = line.split(",")
-        gpu_map[uuid.strip()] = {
-            "gpu_index": int(gpu_index.strip()),
-            "mem_total": int(mem_total),
-            "mem_used": int(mem_used),
-            "util": int(util),
-            "processes": []  # (username, pid, used_memory)
-        }
+        try:
+            gpu_index, uuid, mem_total, mem_used, util = line.split(",")
+            gpu_map[uuid.strip()] = {
+                "gpu_index": int(gpu_index.strip()),
+                "mem_total": int(mem_total),
+                "mem_used": int(mem_used),
+                "util": int(util),
+                "processes": []  # (username, pid, used_memory)
+            }
+        except ValueError:
+            # An errored GPU reports "[Unknown Error]" etc.; skip it (gpu_err_check
+            # reports it) instead of failing the whole server.
+            logging.warning(f"Skipping unparseable nvidia-smi row on {server}: {line.strip()}")
 
     # Step 2: Query running GPU processes
     try:
@@ -454,6 +462,7 @@ def check_gpu_usage_and_alert(local_only: bool = False, skip_alert: bool = False
 BOT_STATE: Dict[str, Any] = {
     "slurm_jobs": {},   # job_id(str) -> {"user": str, "name": str, "state": str, "last_seen": str, "opt_out": bool, "queued_time": str, "running_time": str|None}
     "gpu_flags": {},    # "server|gpu_idx|user" -> first_flag_iso (two-strike tracking)
+    "gpu_errors": {},   # server -> {"gpus": {label: detail}, "first_seen", "last_alert": iso, "drained": bool}
     "user_mutes": {
         "slurm_notification": {},  # username -> expiry_iso (24h mute for slurm alerts)
         "gpu_check": {},           # username -> expiry_iso (12h cooldown after GPU alert)
@@ -550,6 +559,7 @@ def read_bot_state_from_file() -> None:
         return
     BOT_STATE["slurm_jobs"] = data.get("slurm_jobs", {})
     BOT_STATE["gpu_flags"] = data.get("gpu_flags", {})
+    BOT_STATE["gpu_errors"] = data.get("gpu_errors", {})
     for mute_type in BOT_STATE["user_mutes"]:
         BOT_STATE["user_mutes"][mute_type] = data.get("user_mutes", {}).get(mute_type, {})
     disk_gif = data.get("gif_reply", {}) or {}
@@ -1473,6 +1483,181 @@ def paper_curator_catch_up_due() -> bool:
         return False
 
 
+# --- Stuck GPU (nvidia-smi ERR!) detection ---
+# What nvidia-smi prints for a wedged GPU: "ERR!" in the table view,
+# "[Unknown Error]" / "[GPU requires reset]" in --query-gpu fields, or
+# "Unable to determine the device handle ... GPU is lost" on stderr.
+_GPU_ERR_MARKERS = ("err!", "unknown error", "requires reset", "gpu is lost", "fallen off the bus")
+_PCI_BUS_ID_RE = re.compile(r"[0-9A-Fa-f]{4,8}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9A-Fa-f]\b")
+GPU_ERR_DRAIN_REASON = "slackbot: GPU ERR"
+SCONTROL = "/usr/local/slurm/bin/scontrol"
+
+
+def _has_gpu_err_marker(text: str) -> bool:
+    low = text.lower()
+    return any(m in low for m in _GPU_ERR_MARKERS)
+
+
+def _query_gpu_errors(server: str) -> Optional[Dict[str, str]]:
+    """
+    Return {gpu_label: detail} for the GPUs nvidia-smi reports as errored on
+    `server`, or {} if all are healthy. Returns None when the probe itself
+    could not run (ssh down, timeout): callers must keep their previous state
+    rather than read None as "all clear".
+
+    Unlike run_remote_command, this keeps the output of a non-zero exit,
+    because a lost GPU makes nvidia-smi fail and the reason is on stderr.
+    """
+    cmd = ("nvidia-smi --query-gpu=index,pci.bus_id,temperature.gpu,power.draw,utilization.gpu,memory.used "
+           "--format=csv,noheader,nounits")
+    argv = ["bash", "-c", cmd] if server == "localhost" else ["ssh", *_ssh_base_opts(), server, cmd]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        logging.error(f"GPU ERR probe on {server} timed out")
+        return None
+    except Exception as e:
+        logging.error(f"GPU ERR probe on {server} failed: {e}")
+        return None
+    errors: Dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        fields = [f.strip() for f in line.split(",")]
+        if len(fields) < 2 or not _has_gpu_err_marker(line):
+            continue
+        label = f"GPU {fields[0]}" if fields[0].isdigit() else f"GPU {fields[1]}"
+        errors[label] = line.strip()
+    for line in proc.stderr.splitlines() + proc.stdout.splitlines():
+        if "," in line or not _has_gpu_err_marker(line):
+            continue
+        bus = _PCI_BUS_ID_RE.search(line)
+        errors[f"GPU {bus.group(0)}" if bus else "nvidia-smi"] = line.strip()
+    if errors:
+        return errors
+    # ssh exits 255 when it can't connect, but nvidia-smi ALSO exits 255 when a
+    # GPU is lost, so only read 255 as "unreachable" once no GPU error was found
+    # above (bagel's lost GPU went unreported for two weeks this way).
+    if (proc.returncode == 255 and server != "localhost") or proc.returncode == 127:
+        logging.error(f"GPU ERR probe could not run on {server} (exit {proc.returncode}): {proc.stderr.strip()}")
+        return None
+    if proc.returncode != 0:
+        # e.g. "Failed to initialize NVML: Driver/library version mismatch".
+        detail = (proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}").splitlines()[0]
+        errors["nvidia-smi"] = detail
+    return errors
+
+
+def _slurm_node_line(node: str) -> Optional[str]:
+    out = run_remote_command(f"{SCONTROL} show node -o {shlex.quote(node)}", SLURM_SERVER, timeout=15)
+    return out or None
+
+
+def _slurm_drain_cmd(node: str, reason: str) -> str:
+    return f"{SCONTROL} update NodeName={shlex.quote(node)} State=DRAIN Reason={shlex.quote(reason)}"
+
+
+def _drain_slurm_node(node: str, labels: List[str]) -> Tuple[bool, str]:
+    """DRAIN `node` so Slurm stops scheduling onto it. Returns (drained_by_us, note for the alert)."""
+    detail = ", ".join(sorted(labels))
+    reason = f"{GPU_ERR_DRAIN_REASON} ({detail})"
+    line = _slurm_node_line(node)
+    if line and re.search(r"\bState=\S*(DRAIN|DOWN)", line):
+        return False, f"Slurm node `{node}` was already drained/down, so it was left as is."
+    # The wrapper rebuilds the reason itself from GPU_ERR_DRAIN_REASON + detail.
+    if run_remote_command(f"{GPU_ERR_DRAIN_CMD} drain {shlex.quote(node)} {shlex.quote(detail)}", SLURM_SERVER, timeout=15) is None:
+        return False, (f":no_entry: Could not drain `{node}` automatically (is `gpu-node-drain` installed with its "
+                       f"sudoers rule on `{SLURM_SERVER}`?). To stop new jobs landing there, run:\n"
+                       f"```sudo {_slurm_drain_cmd(node, reason)}```")
+    logging.info(f"Drained Slurm node {node}: {reason}")
+    return True, f":construction: Drained Slurm node `{node}`: running jobs continue, no new jobs will be scheduled there."
+
+
+def _resume_slurm_node(node: str) -> str:
+    """RESUME `node` if it is still drained with the bot's reason; leave an admin's drain alone."""
+    line = _slurm_node_line(node)
+    if line is None:
+        return f"Couldn't read Slurm state for `{node}`; check whether it needs `scontrol update NodeName={node} State=RESUME`."
+    if GPU_ERR_DRAIN_REASON not in line:
+        return f"`{node}` no longer carries the bot's drain reason, so its Slurm state was left alone."
+    if run_remote_command(f"{GPU_ERR_DRAIN_CMD} resume {shlex.quote(node)}", SLURM_SERVER, timeout=15) is None:
+        cmd = f"{SCONTROL} update NodeName={shlex.quote(node)} State=RESUME"
+        return f":no_entry: Could not resume `{node}` automatically. Run:\n```sudo {cmd}```"
+    logging.info(f"Resumed Slurm node {node}")
+    return f":white_check_mark: Resumed Slurm node `{node}`."
+
+
+def _gpu_err_alert(message: str) -> None:
+    for user in GPU_ERR_ALERT_USERS:
+        send_slack_alert(message, recipient=f"@{user}", notify_admin=False)
+
+
+def check_gpu_errors_and_alert() -> bool:
+    """
+    Find GPUs stuck in the ERR state and DM GPU_ERR_ALERT_USERS. Alerts when a
+    GPU first goes bad (optionally draining the Slurm node), reminds every
+    GPU_ERR_REMINDER_HOURS while it stays bad, and reports recovery. A server
+    whose probe fails keeps its previous state. Returns True if anything was sent.
+    """
+    if not ENABLE_GPU_ERR_MONITORING:
+        return False
+    logging.info("=== GPU ERR check started ===")
+    read_bot_state_from_file()
+    state: Dict[str, Any] = BOT_STATE["gpu_errors"]
+    now = datetime.now()
+    alerted = False
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(GPU_ERR_SERVERS))) as executor:
+        results = dict(zip(GPU_ERR_SERVERS, executor.map(_query_gpu_errors, GPU_ERR_SERVERS)))
+
+    for server, errors in results.items():
+        if errors is None:
+            continue
+        prev = state.get(server)
+
+        if errors:
+            new_labels = sorted(set(errors) - set(prev["gpus"] if prev else {}))
+            details = "\n".join(f"    •  {label}: `{errors[label]}`" for label in sorted(errors))
+            if new_labels:
+                entry = prev or {"first_seen": now.isoformat(), "drained": False}
+                notes = []
+                if GPU_ERR_AUTO_DRAIN and server in SLURM_SUPPORTED_SERVERS and not entry["drained"]:
+                    drained, note = _drain_slurm_node(server, list(errors))
+                    entry["drained"] = drained
+                    notes.append(note)
+                _gpu_err_alert(
+                    f":rotating_light: GPU error on `{server}`: nvidia-smi reports "
+                    f"{', '.join(new_labels)} in an error state (probably needs a GPU reset or reboot).\n"
+                    + details + ("\n" + "\n".join(notes) if notes else "")
+                )
+                entry["last_alert"] = now.isoformat()
+                alerted = True
+            else:
+                entry = prev
+                if now - datetime.fromisoformat(entry["last_alert"]) >= timedelta(hours=GPU_ERR_REMINDER_HOURS):
+                    since = datetime.fromisoformat(entry["first_seen"]).strftime("%Y-%m-%d %H:%M")
+                    drained = " (Slurm node drained by the bot)" if entry["drained"] else ""
+                    _gpu_err_alert(f":rotating_light: Reminder: GPUs on `{server}` still in an error state since {since}{drained}:\n" + details)
+                    entry["last_alert"] = now.isoformat()
+                    alerted = True
+            entry["gpus"] = errors
+            state[server] = entry
+
+        elif prev:
+            notes = []
+            if prev.get("drained"):
+                notes.append(_resume_slurm_node(server))
+            _gpu_err_alert(
+                f":white_check_mark: GPUs on `{server}` are healthy again "
+                f"(errored: {', '.join(sorted(prev['gpus']))})."
+                + ("\n" + "\n".join(notes) if notes else "")
+            )
+            del state[server]
+            alerted = True
+
+    persist_bot_state(["gpu_errors"])
+    logging.info("=== GPU ERR check completed ===\n")
+    return alerted
+
+
 scheduled_tasks = {
     "disk_scan": {
         "desc": "Scan `/home` disk usage of every user",
@@ -1495,6 +1680,16 @@ scheduled_tasks = {
         "enabled": ENABLE_GPU_MONITORING,
         "function": check_gpu_usage_and_alert,
         "cool_down_interval": None,
+        "last_run_time": None,
+    },
+    "gpu_err_check": {
+        "desc": "Check for GPUs stuck in the nvidia-smi ERR state (DMs GPU_ERR_ALERT_USERS, drains the Slurm node)",
+        "type": "interval",
+        "interval": timedelta(minutes=10),
+        "next_time": None,
+        "enabled": ENABLE_GPU_ERR_MONITORING,
+        "function": check_gpu_errors_and_alert,
+        "cool_down_interval": None,  # reminders are paced by GPU_ERR_REMINDER_HOURS
         "last_run_time": None,
     },
     "partition_check": {

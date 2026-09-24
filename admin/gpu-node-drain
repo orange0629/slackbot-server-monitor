@@ -1,0 +1,58 @@
+#!/bin/bash
+# gpu-node-drain: the only Slurm admin action the slackbot may take.
+#
+# Lets the bot DRAIN a GPU node whose GPU is stuck in nvidia-smi's ERR state,
+# and RESUME it afterwards, without giving it general sudo or scontrol rights.
+# Everything the bot can influence is checked here: the node must be on the
+# allowlist, the drain reason is fixed (the bot's GPU labels are appended only
+# after being stripped to a safe character set), and resume only undoes a
+# drain this script made, never one an admin set by hand.
+#
+# Install (as root, on the Slurm controller host the bot runs on):
+#   install -o root -g root -m 0755 admin/gpu-node-drain /usr/local/sbin/gpu-node-drain
+# Sudoers (/etc/sudoers.d/slackbot-gpu-drain, mode 0440, edit with visudo):
+#   jurgens ALL=(slurm) NOPASSWD: /usr/local/sbin/gpu-node-drain
+#
+# Usage: gpu-node-drain drain <node> [gpu-label ...]
+#        gpu-node-drain resume <node>
+set -euo pipefail
+
+SCONTROL=/usr/local/slurm/bin/scontrol
+ALLOWED_NODES="taco sushi lackerli"
+REASON_PREFIX="slackbot: GPU ERR"
+
+usage() {
+    echo "usage: $0 drain <node> [gpu-label ...] | resume <node>" >&2
+    exit 2
+}
+
+[ $# -ge 2 ] || usage
+action=$1
+node=$2
+shift 2
+
+allowed=0
+for n in $ALLOWED_NODES; do
+    [ "$node" = "$n" ] && allowed=1
+done
+if [ $allowed -ne 1 ]; then
+    echo "gpu-node-drain: node '$node' is not in the allowlist ($ALLOWED_NODES)" >&2
+    exit 2
+fi
+
+case $action in
+    drain)
+        detail=$(printf '%s' "$*" | tr -cd 'A-Za-z0-9 ,.:_-' | cut -c1-80)
+        exec "$SCONTROL" update NodeName="$node" State=DRAIN Reason="$REASON_PREFIX${detail:+ ($detail)}"
+        ;;
+    resume)
+        if ! "$SCONTROL" show node -o "$node" | grep -qF "Reason=$REASON_PREFIX"; then
+            echo "gpu-node-drain: $node was not drained by the slackbot; leaving it alone" >&2
+            exit 3
+        fi
+        exec "$SCONTROL" update NodeName="$node" State=RESUME
+        ;;
+    *)
+        usage
+        ;;
+esac

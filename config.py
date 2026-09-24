@@ -30,6 +30,24 @@ GPU_VRAM_THRESHOLD_PERCENT = 50
 GPU_UTILIZATION_THRESHOLD_PERCENT = 8
 AVAILABLE_SERVERS = ["sushi", "lackerli", "burger", "taco", "bagel"]
 
+# Stuck-GPU detection: GPUs that nvidia-smi reports as ERR! / "Unknown Error" /
+# "GPU requires reset" (seen on taco and sushi). Alerts GPU_ERR_ALERT_USERS by DM
+# when a GPU goes bad, re-pings every GPU_ERR_REMINDER_HOURS while it stays bad,
+# and says when it recovers.
+ENABLE_GPU_ERR_MONITORING = True
+GPU_ERR_SERVERS = AVAILABLE_SERVERS
+GPU_ERR_ALERT_USERS = ["jurgens"]
+GPU_ERR_REMINDER_HOURS = 12
+# DRAIN the Slurm node (running jobs keep going, nothing new is scheduled there)
+# when one of its GPUs errors, and RESUME it once every GPU is healthy again, but
+# only if the bot was the one that drained it. The bot never runs scontrol
+# update itself: it calls the root-owned wrapper admin/gpu-node-drain (node
+# allowlist, fixed drain reason) through a one-line sudoers rule on
+# SLURM_SERVER. Install steps are in the script's header. Until it's installed,
+# `sudo -n` fails right away and the alert includes the command to run by hand.
+GPU_ERR_AUTO_DRAIN = True
+GPU_ERR_DRAIN_CMD = "sudo -n -u slurm /usr/local/sbin/gpu-node-drain"
+
 # === SLURM Trigger & Event Queue ===
 ENABLE_SLURM_MONITORING = True
 SLURM_SERVER = "curry"
