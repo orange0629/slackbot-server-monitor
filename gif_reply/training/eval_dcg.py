@@ -23,7 +23,7 @@ import torch
 
 from .data import (
     DEFAULT_FRAME_CACHE_DIR, DEFAULT_TOKEN_CACHE_DIR,
-    cache_path_for_gif, load_meta, load_pepe_examples,
+    load_frames, load_meta, load_pepe_examples,
 )
 
 logger = logging.getLogger(__name__)
@@ -83,11 +83,10 @@ def encode_gif_pool(model, gif_ids: list[str], frame_cache_dir: str, batch_size:
 
     from tqdm import tqdm
     for gid in tqdm(gif_ids, desc="encode gifs"):
-        cp = cache_path_for_gif(gid, frame_cache_dir)
-        try:
-            f = torch.load(cp, map_location="cpu", weights_only=False).float()
-        except Exception:
+        f = load_frames(gid, frame_cache_dir)
+        if f is None:
             continue
+        f = f.float()
         buf.append(f)
         buf_ids.append(gid)
         if len(buf) >= batch_size:

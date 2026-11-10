@@ -8,8 +8,9 @@ Candidate sources (merged + de-duped by gif_id):
   - --candidates-csv: PEPE release CSV (e.g. /shared/2/.../release/gif-metadata.csv)
   - --crawled-jsonl:  the existing crawled index (index_metadata.jsonl)
 
-Frames are loaded from --frame-cache-dir; gifs without a cached frame tensor
-are skipped (with a logged count).
+Frames are loaded from --frame-cache-dir, or re-decoded from the stored source
+gif on a cache miss (data.load_frames); gifs with neither are skipped (with a
+logged count).
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from .data import DEFAULT_FRAME_CACHE_DIR, PEPE_PICKLE, cache_path_for_gif, load_meta, load_pickle_compat
+from .data import DEFAULT_FRAME_CACHE_DIR, PEPE_PICKLE, load_frames, load_meta, load_pickle_compat
 from .model import ModelConfig, SigLIPDualEncoder
 
 logger = logging.getLogger(__name__)
@@ -168,19 +169,18 @@ def main():
         buf_entries.clear()
 
     for gid, entry in tqdm(all_entries.items(), desc="encode"):
-        cp = cache_path_for_gif(gid, args.frame_cache_dir)
-        try:
-            f = torch.load(cp, map_location="cpu", weights_only=False).float()
-        except Exception:
+        f = load_frames(gid, args.frame_cache_dir)
+        if f is None:
             skipped += 1
             continue
+        f = f.float()
         buf.append(f)
         buf_entries.append(entry)
         if len(buf) >= args.batch_size:
             flush()
     flush()
 
-    logger.info(f"kept: {len(kept_entries)}; skipped (missing frames): {skipped}")
+    logger.info(f"kept: {len(kept_entries)}; skipped (no cached frames and no stored source gif): {skipped}")
 
     new_mat = np.concatenate(embeddings, axis=0).astype(np.float32) if embeddings else np.zeros((0, 0), dtype=np.float32)
     if existing_mat is not None and existing_mat.size:

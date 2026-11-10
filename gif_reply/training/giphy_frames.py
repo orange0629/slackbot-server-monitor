@@ -31,7 +31,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import torch
 from tqdm import tqdm
 
-from .data import DEFAULT_FRAME_CACHE_DIR, _decode_mp4_to_frames, _normalize_for_siglip, cache_path_for_gif
+from .data import (DEFAULT_FRAME_CACHE_DIR, _decode_mp4_to_frames, _normalize_for_siglip,
+                   cache_path_for_gif, source_path_for_gif)
 from .phase2 import build_token_cache_for_jsonl, download_one
 
 logger = logging.getLogger(__name__)
@@ -66,7 +67,8 @@ def _resolve_media_url(giphy_id: str, api_key: str) -> str | None:
     return rec.mp4_url or rec.gif_url or None
 
 
-def fetch_and_cache_one(giphy_id: str, api_key: str, gif_dir: str, cache_dir: str, url: str | None = None) -> str:
+def fetch_and_cache_one(giphy_id: str, api_key: str, gif_dir: str, cache_dir: str | None,
+                        url: str | None = None) -> str:
     """Returns 'ok' | 'cached' | 'api_fail' | 'download_fail' | 'decode_fail'.
 
     If `url` is provided, skips the get-by-id API roundtrip — the discoverer
@@ -74,8 +76,13 @@ def fetch_and_cache_one(giphy_id: str, api_key: str, gif_dir: str, cache_dir: st
     through avoids burning a Giphy call per gif.
     """
     gif_id = f"giphy:{giphy_id}"
-    cp = cache_path_for_gif(gif_id, cache_dir)
-    if os.path.exists(cp):
+    # cache_dir=None: keep only the raw gif (decoded once to validate it). Its
+    # frames are re-decoded on demand by data.load_frames, so persisting them
+    # only costs ~45x the raw gif's disk for no reuse.
+    cp = cache_path_for_gif(gif_id, cache_dir) if cache_dir else None
+    if cp and os.path.exists(cp):
+        return "cached"
+    if not cp and source_path_for_gif(gif_id):
         return "cached"
     if url is None:
         try:
@@ -94,6 +101,8 @@ def fetch_and_cache_one(giphy_id: str, api_key: str, gif_dir: str, cache_dir: st
     frames = _decode_mp4_to_frames(raw)  # PyAV handles mp4 and gif
     if frames is None:
         return "decode_fail"
+    if not cp:
+        return "ok"
     frames = _normalize_for_siglip(frames).to(torch.float16)
     os.makedirs(os.path.dirname(cp), exist_ok=True)
     tmp = cp + ".tmp"
@@ -128,7 +137,8 @@ def write_examples(entries: list[dict], cache_dir: str, out_jsonl: str) -> int:
             text = (e.get("alt_text") or "").strip()
             if not text:
                 continue
-            if not os.path.exists(cache_path_for_gif(gif_id, cache_dir)):
+            if not (os.path.exists(cache_path_for_gif(gif_id, cache_dir))
+                    or source_path_for_gif(gif_id)):
                 continue
             f.write(json.dumps({
                 "gif_id": gif_id,

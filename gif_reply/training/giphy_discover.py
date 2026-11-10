@@ -5,8 +5,11 @@ Giphy search results across cycles so we accumulate genuinely-new content
 rather than re-hitting the same top-50 every run.
 
 Output:
-  - Frame tensors cached under `--cache-dir`, keyed `giphy:<id>` — the same
-    scheme `reindex.py` and the stage-1 augmentation dataset both resolve.
+  - Raw gifs under `<pool-dir>/raw_gifs/<id[:2]>/`. Frame tensors are NOT
+    persisted by default: `reindex.py` and the training dataset re-decode them
+    from the raw gif (`data.load_frames`). Pass `--cache-dir` to also write
+    frame tensors (keyed `giphy:<id>`) — ~45x the raw gif's size, which is
+    what filled /shared/0 on 2026-11-07.
   - Metadata appended to `<pool-dir>/index_metadata.jsonl` in the same shape
     as the live served index (gif_id, giphy_id, permalink, alt_text, rating)
     plus `source_query` and `discovered_at` for audit.
@@ -302,7 +305,7 @@ def _flush_records(
     api_key: str,
     seen: set[str],
     pool_jsonl: str,
-    cache_dir: str,
+    cache_dir: str | None,
     gif_dir: str,
     state: DiscoverState,
     *,
@@ -375,7 +378,7 @@ def crawl_one_cycle(
     state: DiscoverState,
     seen: set[str],
     pool_jsonl: str,
-    cache_dir: str,
+    cache_dir: str | None,
     gif_dir: str,
     *,
     queries_per_cycle: int,
@@ -477,7 +480,9 @@ def main():
     p.add_argument("--pool-dir", default=DEFAULT_POOL_DIR)
     p.add_argument("--live-index-metadata", default=DEFAULT_LIVE_INDEX_METADATA,
                    help="existing served index seeded into the dedupe set")
-    p.add_argument("--cache-dir", default=DEFAULT_FRAME_CACHE_DIR)
+    p.add_argument("--cache-dir", default=None,
+                   help=f"also persist frame tensors here (e.g. {DEFAULT_FRAME_CACHE_DIR}); "
+                        "default: keep raw gifs only, frames are re-decoded on demand")
     p.add_argument("--api-key", default=None)
     p.add_argument("--queries-per-cycle", type=int, default=32,
                    help="seed queries advanced one page per cycle")

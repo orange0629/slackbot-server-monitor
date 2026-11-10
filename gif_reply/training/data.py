@@ -181,6 +181,51 @@ def cache_path_for_gif(gif_id: str, cache_dir: str) -> str:
     return os.path.join(cache_dir, gif_id[:2], f"{gif_id}.pt")
 
 
+# Stored source gifs for `giphy:<id>` frames, laid out <dir>/<id[:2]>/<id>.{mp4,gif}.
+# A cached frame tensor is a pure function of its source (re-decoding was
+# verified bit-exact on 2026-11-10), so the frame cache is disposable for any
+# gif whose source is stored here or under PEPE_GIFS_ROOT; load_frames()
+# re-decodes on a cache miss. Frames dropped on that basis are listed in
+# /shared/6/projects/gif-reply-slack-bot/dropped_frames_manifest.tsv.
+GIPHY_RAW_DIRS = (
+    "/shared/0/projects/gif-reply-slack-bot/discover_pool/raw_gifs",
+    "/shared/0/projects/gif-reply-slack-bot/phase2/giphy/gifs",
+)
+
+
+def source_path_for_gif(gif_id: str, pepe_root: str = PEPE_GIFS_ROOT) -> str | None:
+    """Stored source gif/mp4 a frame tensor can be re-decoded from, or None."""
+    if gif_id.startswith("giphy:"):
+        gid = gif_id.split(":", 1)[1]
+        for d in GIPHY_RAW_DIRS:
+            for ext in (".mp4", ".gif"):
+                p = os.path.join(d, gid[:2], gid + ext)
+                if os.path.exists(p):
+                    return p
+        return None
+    try:
+        p = gif_id_to_mp4_path(gif_id, pepe_root)
+    except ValueError:
+        return None
+    return p if os.path.exists(p) else None
+
+
+def load_frames(gif_id: str, cache_dir: str) -> torch.Tensor | None:
+    """fp16 (N_FRAMES, 3, H, W) frames: from the cache, else decoded from the
+    stored source gif (not written back). None if neither exists."""
+    try:
+        return torch.load(cache_path_for_gif(gif_id, cache_dir), map_location="cpu", weights_only=False)
+    except Exception:
+        pass
+    src = source_path_for_gif(gif_id)
+    if src is None:
+        return None
+    frames = _decode_mp4_to_frames(src)
+    if frames is None:
+        return None
+    return _normalize_for_siglip(frames).to(torch.float16)
+
+
 def decode_and_cache(gif_id: str, cache_dir: str, gifs_root: str = PEPE_GIFS_ROOT) -> bool:
     """Decode → normalize → save. Returns True on success."""
     out = cache_path_for_gif(gif_id, cache_dir)
@@ -260,7 +305,8 @@ class Example:
 class GifReplyDataset(Dataset):
     """Returns dicts with input_ids, attention_mask, frames, tag_vec.
 
-    Loads frames lazily from the on-disk cache; missing frames are skipped at
+    Loads frames lazily from the on-disk cache, re-decoding from the stored
+    source gif on a miss (load_frames); gifs with neither are skipped at
     __getitem__ time by returning a sentinel that the collate function drops.
     """
 
@@ -295,11 +341,10 @@ class GifReplyDataset(Dataset):
         ex = self.examples[idx]
         gif_id = ex["gif_id"] if isinstance(ex, dict) else ex.gif_id
         tag_indices = ex["tag_indices"] if isinstance(ex, dict) else ex.tag_indices
-        cache_path = cache_path_for_gif(gif_id, self.frame_cache_dir)
-        try:
-            frames = torch.load(cache_path, map_location="cpu", weights_only=False).float()
-        except Exception:
+        frames = load_frames(gif_id, self.frame_cache_dir)
+        if frames is None:
             return None  # collate drops Nones
+        frames = frames.float()
         if self.n_frames is not None and frames.shape[0] > self.n_frames:
             # Evenly subsample the cached frames (cache is N_FRAMES, ordered).
             step = max(frames.shape[0] // self.n_frames, 1)
