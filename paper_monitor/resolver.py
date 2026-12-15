@@ -252,6 +252,12 @@ def scrape_html(url: str) -> Dict:
         out["arxiv_id"] = arxiv.strip()
 
     out["title"] = first("citation_title", "dc.title", "og:title") or p.title
+    # Extra key for the link inbox's snippet; existing callers ignore it.
+    out["description"] = first("og:description", "description",
+                               "twitter:description", "citation_abstract",
+                               "dc.description")
+    out["site_name"] = first("og:site_name")
+    out["og_title"] = first("og:title", "twitter:title")
     out["authors"] = [a.strip() for a in all_("citation_author", "dc.creator") if a.strip()]
 
     # Some pages link the DOI in body text only.

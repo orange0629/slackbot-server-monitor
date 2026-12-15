@@ -484,6 +484,34 @@ not run on the scheduler.
 
 ---
 
+## Link inbox
+
+Drop a URL in the private `#link-inbox` channel. The bot fetches the title and a
+short snippet (papers get an author/year byline via the paper monitor's
+resolver), picks `#interesting-papers` (papers, research/tech blog posts) or
+`#random` (everything else), and **schedules the post as you** in that channel's
+next free top-of-hour slot (Mon–Fri, 9:00–17:00, one post per hour per channel).
+It replies in the thread with a preview and **Move / Post now / Cancel** buttons.
+
+- Text typed next to a single link replaces the auto snippet as your comment.
+- Routing: host rules in `config.py` (`LINK_INBOX_PAPER_HOSTS`, `_BLOG_HOSTS`,
+  `_OTHER_HOSTS`) first; ambiguous links ask the pinned vLLM endpoint on burger
+  (`PAPER_CURATOR_VLLM_ENDPOINTS`); if it's down the link goes to `#random`
+  marked "guess".
+- Queue state lives in Slack: scheduled posts show up in your own
+  *Scheduled messages* list, and edits or deletions made there are respected.
+- Dry run without Slack: `python -m link_inbox <url> [<url> ...]`.
+
+### One-time setup
+1. Create the private channel and `/invite @food-bot` (done: `C0CSBG7CTM5`).
+2. api.slack.com/apps → food-bot:
+   - *OAuth & Permissions* → **User Token Scopes** → add `chat:write`.
+   - *Event Subscriptions* → *Subscribe to bot events* → make sure
+     `message.groups` is listed (private-channel messages) → **Save Changes**.
+   - Reinstall to the workspace when the yellow banner asks.
+3. Copy the **User OAuth Token** (`xoxp-…`) into `.env` as `SLACK_USER_TOKEN=…`.
+4. Restart the bot.
+
 ## Paper curator
 
 Daily agentic literature scan. Pulls fresh papers from arXiv + OSF + journal

@@ -34,6 +34,8 @@ from config import (
     GPU_ERR_AUTO_DRAIN, GPU_ERR_DRAIN_CMD,
 )
 from paper_monitor import handle_paper_message
+import link_inbox
+from link_inbox import handle_link_message
 try:
     from config_secret import GIPHY_API_KEY  # type: ignore
 except ImportError:
@@ -909,6 +911,12 @@ def handle_message(event, client, logger):
         return
     if event.get("bot_id"):
         return
+
+    try:
+        if handle_link_message(event, client):
+            return  # link-inbox channel: nothing else (GIFs, paper log) applies
+    except Exception as e:
+        logging.error(f"link_inbox handler failed: {e}")
 
     if ENABLE_PAPER_MONITOR:
         try:
@@ -2581,6 +2589,21 @@ def handle_paper_curator_run(ack, body, respond):
                 pass
 
     threading.Thread(target=_bg, daemon=True).start()
+
+
+@app.action("link_inbox_switch")
+def handle_link_inbox_switch(ack, body, action, client):
+    link_inbox.on_switch(ack, body, action, client)
+
+
+@app.action("link_inbox_post_now")
+def handle_link_inbox_post_now(ack, body, action, client):
+    link_inbox.on_post_now(ack, body, action, client)
+
+
+@app.action("link_inbox_cancel")
+def handle_link_inbox_cancel(ack, body, action, client):
+    link_inbox.on_cancel(ack, body, action, client)
 
 
 def start_slack_bot() -> None:

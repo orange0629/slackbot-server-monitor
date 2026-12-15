@@ -94,6 +94,48 @@ PAPERS_BACKFILL_CUTOFF = "2024-01-01"  # backfill stops at this date (UTC, inclu
 PAPERS_HTTP_TIMEOUT = 15  # seconds, for OpenAlex / Semantic Scholar / page fetches
 PAPERS_PDF_MAX_BYTES = 25 * 1024 * 1024  # skip PDFs larger than 25 MB
 
+# === Link inbox (drop a URL in a private channel -> formatted, hour-slotted reshare) ===
+# The owner posts a link in LINK_INBOX_CHANNEL; the bot fetches title + snippet,
+# routes it to papers/other, and schedules it AS THE OWNER (SLACK_USER_TOKEN in
+# .env, user scope chat:write) at the next free top-of-hour slot in that channel.
+ENABLE_LINK_INBOX = True
+LINK_INBOX_CHANNEL = "C0CSBG7CTM5"          # #link-inbox (private)
+LINK_INBOX_OWNER = "U02DKND9KQC"            # only this user's messages/clicks are acted on
+LINK_INBOX_PAPERS_CHANNEL = "CD9N5JD4Z"     # #interesting-papers
+LINK_INBOX_OTHER_CHANNEL = "CE3TSE97F"      # #random
+LINK_INBOX_POST_HOURS = range(9, 18)        # top-of-hour slots 9:00 ... 17:00, server-local time
+LINK_INBOX_POST_WEEKDAYS = [0, 1, 2, 3, 4]  # Mon–Fri (datetime.weekday())
+LINK_INBOX_MIN_LEAD_SECONDS = 120           # a slot closer than this to now is skipped
+LINK_INBOX_UNFURL = False                   # the post carries its own title + snippet
+LINK_INBOX_SNIPPET_CHARS = 220
+LINK_INBOX_LLM_TIMEOUT = 30                 # seconds for the routing fallback on burger
+# Hosts whose links always go to the papers channel (suffix match on the hostname).
+LINK_INBOX_PAPER_HOSTS = [
+    "arxiv.org", "aclanthology.org", "openreview.net", "biorxiv.org", "medrxiv.org",
+    "osf.io", "psyarxiv.com", "ssrn.com", "papers.ssrn.com", "dl.acm.org", "doi.org",
+    "semanticscholar.org", "proceedings.neurips.cc", "proceedings.mlr.press",
+    "jmlr.org", "aaai.org", "ojs.aaai.org", "ieeexplore.ieee.org", "nature.com",
+    "science.org", "pnas.org", "journals.plos.org", "sciencedirect.com",
+    "springer.com", "link.springer.com", "tandfonline.com", "sagepub.com",
+    "wiley.com", "onlinelibrary.wiley.com", "researchgate.net", "pubmed.ncbi.nlm.nih.gov",
+    "ncbi.nlm.nih.gov", "huggingface.co/papers", "paperswithcode.com",
+]
+# Blog-ish hosts that count as "interesting-papers" material.
+LINK_INBOX_BLOG_HOSTS = [
+    "substack.com", "medium.com", "github.io", "distill.pub", "huggingface.co/blog",
+    "lesswrong.com", "alignmentforum.org", "thegradient.pub", "lilianweng.github.io",
+    "transformer-circuits.pub", "bair.berkeley.edu", "ai.stanford.edu", "blog.ml.cmu.edu",
+    "research.google", "ai.meta.com/blog", "anthropic.com/research", "anthropic.com/news",
+    "openai.com/index", "openai.com/research", "deepmind.google", "magazine.sebastianraschka.com",
+    "simonwillison.net", "jalammar.github.io", "colah.github.io", "gwern.net",
+]
+# Hosts that are clearly not papers/blogs; skip the LLM and send to "other".
+LINK_INBOX_OTHER_HOSTS = [
+    "youtube.com", "youtu.be", "tiktok.com", "instagram.com", "reddit.com",
+    "nytimes.com", "washingtonpost.com", "theguardian.com", "cnn.com", "bbc.com",
+    "bbc.co.uk", "espn.com", "imdb.com", "spotify.com", "amazon.com", "xkcd.com",
+]
+
 # === Paper curator (daily agentic digest) ===
 ENABLE_PAPER_CURATOR = True
 PAPER_CURATOR_CHANNEL = "interesting-papers"     # name (no '#') or channel ID
