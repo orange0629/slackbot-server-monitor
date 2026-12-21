@@ -1,7 +1,8 @@
 """Slack glue for the link inbox.
 
-The owner posts a link in LINK_INBOX_CHANNEL. The bot (bot token) replies in
-the thread with a preview, the destination and the slot. The reshare itself is
+The owner posts a link in LINK_INBOX_CHANNEL. With LINK_INBOX_PREVIEW_REPLY the
+bot (bot token) replies in the thread with a preview, the destination and the
+slot; otherwise it stays silent unless something fails. The reshare itself is
 scheduled with the owner's user token. The buttons carry their state in their
 `value` JSON, so nothing is stored locally.
 """
@@ -16,7 +17,7 @@ from slack_sdk.errors import SlackApiError
 
 from config import (
     ENABLE_LINK_INBOX, LINK_INBOX_CHANNEL, LINK_INBOX_OTHER_CHANNEL, LINK_INBOX_OWNER,
-    LINK_INBOX_PAPERS_CHANNEL,
+    LINK_INBOX_PAPERS_CHANNEL, LINK_INBOX_PREVIEW_REPLY,
 )
 try:
     from config_secret import SLACK_USER_TOKEN
@@ -96,6 +97,8 @@ def _process(url: str, comment: str, channel: str, thread_ts: str, client) -> No
         client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=text,
                                 blocks=_blocks(f":x: Couldn't schedule in <#{CHANNEL_FOR[dest]}>: "
                                                f"`{err}`", text, None))
+        return
+    if not LINK_INBOX_PREVIEW_REPLY:
         return
     state = {"sid": sid, "dest": dest, "at": post_at, "text": text}
     client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=text,

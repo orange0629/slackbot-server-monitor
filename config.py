@@ -107,6 +107,10 @@ LINK_INBOX_POST_HOURS = range(9, 18)        # top-of-hour slots 9:00 ... 17:00, 
 LINK_INBOX_POST_WEEKDAYS = [0, 1, 2, 3, 4]  # Mon–Fri (datetime.weekday())
 LINK_INBOX_MIN_LEAD_SECONDS = 120           # a slot closer than this to now is skipped
 LINK_INBOX_UNFURL = False                   # the post carries its own title + snippet
+# Reply in the inbox thread with the draft + Move/Post now/Cancel buttons after
+# scheduling. Off: scheduled posts are visible in Slack's Scheduled messages
+# view. Failures still get a thread reply either way.
+LINK_INBOX_PREVIEW_REPLY = False
 LINK_INBOX_SNIPPET_CHARS = 220
 LINK_INBOX_LLM_TIMEOUT = 30                 # seconds for the routing fallback on burger
 # Hosts whose links always go to the papers channel (suffix match on the hostname).

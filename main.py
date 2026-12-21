@@ -12,7 +12,7 @@ from filelock import FileLock
 from datetime import datetime, timedelta
 from slack_sdk.errors import SlackApiError
 from slack_bolt import App
-from slack_bolt.adapter.socket_mode import SocketModeHandler
+from slack_bolt.adapter.socket_mode.websocket_client import SocketModeHandler
 from typing import Dict, List, Optional, Union, Any, Set, Tuple, Callable, Iterable
 from config import (
     SLACK_CHANNEL, SCAN_METHOD, HOME_DIR, NCDU_CACHE_PATH,
@@ -53,7 +53,64 @@ import concurrent.futures
 MAX_MONITOR_LOG_BYTES = 5 * 1024 * 1024  # 5 MB
 MONITOR_LOG_BACKUP_COUNT = 5
 
-file_handler = RotatingFileHandler(
+class MultiProcessRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler that several processes can share safely.
+
+    The handler is created before the parent forks the `slack_bot` and
+    `scheduler` workers (and the scheduler forks isolated task children), so
+    every process holds its own fd for the same file. With the stock handler
+    each one rotates on its own: the first to hit maxBytes renames the file and
+    the others keep appending to the renamed (and later deleted) copy. In Dec
+    2026 that left the scheduler and the parent writing to stale `.nfs*` files
+    for days while monitor.log held only the Slack process's output.
+
+    Fix: before each write, reopen if the path no longer points at our fd's
+    inode (someone else rotated), and serialize rollover with a FileLock,
+    re-checking the size once the lock is held so only one process rotates.
+    """
+
+    def __init__(self, filename, *args, **kwargs):
+        super().__init__(filename, *args, **kwargs)
+        self._rotate_lock = FileLock(self.baseFilename + ".lock", timeout=10)
+
+    def _reopen_if_moved(self) -> None:
+        if self.stream is None:
+            return
+        try:
+            on_disk = os.stat(self.baseFilename)
+            ours = os.fstat(self.stream.fileno())
+            moved = (on_disk.st_dev, on_disk.st_ino) != (ours.st_dev, ours.st_ino)
+        except FileNotFoundError:
+            moved = True
+        except OSError:
+            return
+        if moved:
+            try:
+                self.stream.close()
+            finally:
+                self.stream = self._open()
+
+    def shouldRollover(self, record) -> bool:
+        self._reopen_if_moved()
+        return super().shouldRollover(record)
+
+    def doRollover(self) -> None:
+        try:
+            with self._rotate_lock:
+                self._reopen_if_moved()
+                if self.stream is not None:
+                    self.stream.seek(0, 2)
+                    if self.stream.tell() < self.maxBytes:
+                        return  # another process rotated while we waited
+                super().doRollover()
+        except Exception:
+            # Never let rotation trouble (lock timeout, NFS hiccup) drop the
+            # record; the next write will try again.
+            if self.stream is None:
+                self.stream = self._open()
+
+
+file_handler = MultiProcessRotatingFileHandler(
     MONITOR_LOG_FILE,
     maxBytes=MAX_MONITOR_LOG_BYTES,
     backupCount=MONITOR_LOG_BACKUP_COUNT,
@@ -2606,11 +2663,107 @@ def handle_link_inbox_cancel(ack, body, action, client):
     link_inbox.on_cancel(ack, body, action, client)
 
 
+# Socket Mode watchdog. The builtin slack_sdk client wedged twice in Dec 2026
+# (every reconnect died with BrokenPipeError within a millisecond, for days)
+# and never recovered on its own; only a process restart fixed it. We now use
+# the websocket-client backend, and as a backstop the slack_bot worker exits
+# if it has been disconnected this long, so supervise_workers restarts it and
+# DMs about the death.
+SLACK_SOCKET_CHECK_INTERVAL = 15  # seconds
+SLACK_SOCKET_WARN_AFTER = timedelta(minutes=2)
+SLACK_SOCKET_RESTART_AFTER = timedelta(minutes=10)
+
+
 def start_slack_bot() -> None:
-    handler = SocketModeHandler(app, SLACK_APP_TOKEN) # SLACK_APP_TOKEN_DICT[os.uname().nodename])
-    handler.start()
+    handler = SocketModeHandler(app, SLACK_APP_TOKEN)
+    handler.connect()
+    logging.info("⚡️ Bolt app is running (websocket-client Socket Mode)")
+
+    down_since: Optional[datetime] = None
+    warned = False
+    while True:
+        time.sleep(SLACK_SOCKET_CHECK_INTERVAL)
+        now = datetime.now()
+        if handler.client.is_connected():
+            if down_since is not None and warned:
+                logging.info(f"Slack Socket Mode reconnected after "
+                             f"{str(now - down_since).split('.')[0]} down")
+            down_since, warned = None, False
+            continue
+        if down_since is None:
+            down_since = now
+            continue
+        down = now - down_since
+        if down >= SLACK_SOCKET_RESTART_AFTER:
+            logging.error(f"Slack Socket Mode disconnected for "
+                          f"{str(down).split('.')[0]}; exiting so the supervisor "
+                          f"restarts the slack_bot worker")
+            logging.shutdown()
+            os._exit(1)
+        if down >= SLACK_SOCKET_WARN_AFTER and not warned:
+            logging.warning(f"Slack Socket Mode disconnected for "
+                            f"{str(down).split('.')[0]}; Slack events "
+                            f"(messages, buttons, /food-bot) are not arriving")
+            warned = True
+
+# A worker can die without taking the other down (e.g. SIGBUS when an NFS
+# server backing mmap'd model weights goes away — sushi rebooting killed the
+# scheduler on 2026-09-23 while the Slack process kept logging, so the bot
+# looked alive but posted nothing for hours). The parent supervises both and
+# restarts any that exit, backing off if one keeps crashing on startup.
+WORKER_CHECK_INTERVAL = 30  # seconds
+WORKER_STABLE_RUNTIME = timedelta(hours=1)  # lived this long -> reset backoff
+WORKER_MAX_BACKOFF = timedelta(minutes=30)
+
+
+def supervise_workers(workers: Dict[str, Callable[[], None]]) -> None:
+    procs: Dict[str, Process] = {}
+    started: Dict[str, datetime] = {}
+    failures: Dict[str, int] = defaultdict(int)
+    restart_at: Dict[str, datetime] = {}
+
+    def _start(name: str) -> None:
+        p = Process(target=workers[name], name=name)
+        p.start()
+        procs[name] = p
+        started[name] = datetime.now()
+        logging.info(f"Started worker `{name}` (pid {p.pid})")
+
+    for name in workers:
+        _start(name)
+
+    while True:
+        time.sleep(WORKER_CHECK_INTERVAL)
+        now = datetime.now()
+        for name, p in procs.items():
+            if p.is_alive():
+                continue
+            if name not in restart_at:
+                code = p.exitcode
+                how = f"signal {-code}" if code is not None and code < 0 else f"exit code {code}"
+                if now - started[name] >= WORKER_STABLE_RUNTIME:
+                    failures[name] = 0
+                failures[name] += 1
+                delay = min(timedelta(seconds=WORKER_CHECK_INTERVAL) * 2 ** (failures[name] - 1),
+                            WORKER_MAX_BACKOFF)
+                restart_at[name] = now + delay
+                logging.error(f"Worker `{name}` (pid {p.pid}) died with {how}; "
+                              f"restarting in {delay}")
+                try:
+                    send_slack_alert(
+                        f":rotating_light: bot worker `{name}` died with {how} "
+                        f"(uptime {str(now - started[name]).split('.')[0]}); restarting in {delay}.",
+                        "@jurgens", notify_admin=False)
+                except Exception as e:
+                    logging.error(f"Could not alert about dead worker `{name}`: {e}")
+            if now >= restart_at[name]:
+                del restart_at[name]
+                _start(name)
+
 
 if __name__ == "__main__":
     warm_up_ssh_connections([*AVAILABLE_SERVERS, SLURM_SERVER])
-    Process(target=start_slack_bot).start()
-    Process(target=start_monitor_scheduler).start()
+    supervise_workers({
+        "slack_bot": start_slack_bot,
+        "scheduler": start_monitor_scheduler,
+    })
