@@ -105,6 +105,12 @@ LINK_INBOX_PAPERS_CHANNEL = "CD9N5JD4Z"     # #interesting-papers
 LINK_INBOX_OTHER_CHANNEL = "CE3TSE97F"      # #random
 LINK_INBOX_POST_HOURS = range(9, 18)        # top-of-hour slots 9:00 ... 17:00, server-local time
 LINK_INBOX_POST_WEEKDAYS = [0, 1, 2, 3, 4]  # Mon–Fri (datetime.weekday())
+# No posts on these US holidays or their observed weekday (names: HOLIDAYS in
+# link_inbox/schedule.py, which also has presidents_day, columbus_day, veterans_day).
+LINK_INBOX_SKIP_HOLIDAYS = [
+    "new_year", "mlk_day", "memorial_day", "juneteenth", "independence_day",
+    "labor_day", "thanksgiving", "christmas",
+]
 LINK_INBOX_MIN_LEAD_SECONDS = 120           # a slot closer than this to now is skipped
 LINK_INBOX_UNFURL = False                   # the post carries its own title + snippet
 # Reply in the inbox thread with the draft + Move/Post now/Cancel buttons after

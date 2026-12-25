@@ -490,7 +490,8 @@ Drop a URL in the private `#link-inbox` channel. The bot fetches the title and a
 short snippet (papers get an author/year byline via the paper monitor's
 resolver), picks `#interesting-papers` (papers, research/tech blog posts) or
 `#random` (everything else), and **schedules the post as you** in that channel's
-next free top-of-hour slot (Mon–Fri, 9:00–17:00, one post per hour per channel).
+next free top-of-hour slot (Mon–Fri, 9:00–17:00, one post per hour per channel),
+skipping major US holidays (`LINK_INBOX_SKIP_HOLIDAYS` in `config.py`).
 It replies in the thread with a preview and **Move / Post now / Cancel** buttons.
 
 - Text typed next to a single link replaces the auto snippet as your comment.

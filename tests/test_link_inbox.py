@@ -1,14 +1,14 @@
 """Link inbox: slot picking, rule routing, snippet/format."""
 import os
 import sys
-from datetime import datetime
+from datetime import date, datetime
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from link_inbox import compose, route  # noqa: E402
-from link_inbox.schedule import floor_hour, next_free_slot  # noqa: E402
+from link_inbox.schedule import floor_hour, is_holiday, next_free_slot  # noqa: E402
 
 HOURS, DAYS = range(9, 18), [0, 1, 2, 3, 4]
 
@@ -41,6 +41,26 @@ def test_min_lead_skips_imminent_slot():
 def test_occupied_slots_skipped():
     taken = [datetime(2026, 12, 15, 14, 0), datetime(2026, 12, 15, 15, 0)]
     assert slot(datetime(2026, 12, 15, 13, 20), taken) == datetime(2026, 12, 15, 16, 0)
+
+
+def test_holidays_skipped():
+    # Christmas 2026 is a Friday, so Thursday evening rolls to Monday.
+    assert slot(datetime(2026, 12, 24, 17, 5)) == datetime(2026, 12, 28, 9, 0)
+    assert slot(datetime(2026, 12, 25, 10, 0)) == datetime(2026, 12, 28, 9, 0)
+    assert slot(datetime(2026, 11, 25, 17, 5)) == datetime(2026, 11, 27, 9, 0)
+
+
+@pytest.mark.parametrize("day", [
+    (2027, 1, 1), (2027, 1, 18), (2027, 5, 31), (2027, 6, 18), (2027, 7, 5),
+    (2027, 9, 6), (2027, 11, 25), (2027, 12, 24), (2027, 12, 31),
+])
+def test_is_holiday(day):  # includes observed days for weekend holidays
+    assert is_holiday(date(*day))
+
+
+def test_ordinary_days_are_not_holidays():
+    for day in [(2027, 1, 4), (2027, 5, 24), (2027, 11, 18), (2026, 12, 24), (2026, 12, 31)]:
+        assert not is_holiday(date(*day))
 
 
 def test_floor_hour():
